@@ -47,18 +47,23 @@ class GeometryMixin:
         to everything drawn on it - and the materials are built before any of
         those meshes are, so the first pass has nothing to look at.
         """
-        settled = 0
+        settled = []
         # Index 0 is the placeholder that keeps the file's ids 1-based.
         for mat in self.materials[1:]:
             if mat is None or mat.ls3d_opacity >= 1.0:
                 continue
             sync_material_flags(mat)
             if effective_opacity(mat) != mat.ls3d_opacity:
-                settled += 1
+                settled.append(mat.name)
         if settled:
+            # Named, not just counted: the number alone leaves the reader to
+            # find which of a model's materials it meant.
+            listed = ", ".join(f"'{name}'" for name in settled[:4])
+            if len(settled) > 4:
+                listed += f" and {len(settled) - 4} more"
             self.report.info(
-                f"{settled} material(s) have an opacity their mesh overrides; "
-                f"the preview shows what the game draws.")
+                f"{len(settled)} material(s) have an opacity their mesh "
+                f"overrides: {listed}. The preview shows what the game draws.")
 
     def _apply_material(self, mat, source):
         # Setting any of these rebuilds the preview on its own, which is what
