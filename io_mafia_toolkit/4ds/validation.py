@@ -11,6 +11,7 @@ common ones into automatic corrections instead, which is what you want when
 importing a mesh weighted in another tool.
 """
 
+import re
 import math
 import os
 import struct
@@ -21,7 +22,8 @@ from ..common import constants as C
 from . import influence
 from .codec.material import has_diffuse_texture
 from .joint_space import (JointSpace, find_armature, mesh_frame_channels,
-                          object_channels, own_channels_at_rest, share_group)
+                          object_channels, own_channels_at_rest, share_group,
+                          shares_of)
 
 #: Weights at or below this are treated as unassigned.
 EPSILON = 1e-10
@@ -38,17 +40,24 @@ MESH_FRAME_DRIFT = 0.1
 #: The joints of Tommy's skeleton the character animations turn, which make a
 #: skeleton a character's.
 CHARACTER_JOINTS = ("back1", "l_thigh", "r_thigh")
+#: The joints the game looks up by name on a person: to test where a shot
+#: hits, to turn the head, to place the feet and to hold a weapon. The shot
+#: test reads each one's place without checking that it was found. Every
+#: person the game ships has all of them.
+PERSON_JOINTS = ("back1", "back3", "neck",
+                 "l_thigh", "l_shin", "l_foot", "l_arm", "l_elbow", "l_hand",
+                 "r_thigh", "r_shin", "r_foot", "r_arm", "r_elbow", "r_hand")
+
+#: A morph keeps its target count - the basis included - and its group count
+#: in one byte each.
+MAX_MORPH_TARGETS = 0xFF
+MAX_MORPH_GROUPS = 0xFF
 
 
 #: What to do about any of the three weight rules, in one place: one button
-#: puts all three right, in the one order that works.
-FIX_WEIGHTS_FIX = (
-    "Press Fix Weights in the 4DS Model tab, which puts all three weight "
-    "rules right at once - it cuts a vertex to its two strongest influences, "
-    "resolves a pair that is not a joint and its own parent to the stronger "
-    "of the two, and makes the weights total one by giving the mesh frame's "
-    "share whatever the joints leave. Blender's own Normalize All cannot do "
-    "the last of those: the share is not a joint, so it does not count it.")
+#: puts all three right, in the one order that works. How it does that is the
+#: button's own tooltip; said here once per rule, it filled the report.
+FIX_WEIGHTS_FIX = "Press Fix Weights in the 4DS Model tab."
 
 
 class _WeightSetting:
@@ -82,7 +91,7 @@ class _WeightSetting:
                           for b in armature.data.bones}
         self.bone_names = set(self.parent_of)
         self.group_name = {vg.index: vg.name for vg in obj.vertex_groups}
-        # A share read the other way round - Invert off - cannot be set by
+        # A share read the other way around - Invert off - cannot be set by
         # weight directly, so the repairs leave it alone.
         self.group_index = {vg.name: vg.index for vg in obj.vertex_groups
                             if vg.index != self.share_index or self.inverted}
@@ -104,81 +113,377 @@ class _WeightSetting:
         return found
 
 
-def validate_skin_weights(obj, report, on_error):
+def validate_skin_weights(obj, report, on_error, base=None):
     """Check the bone weights on a skinned mesh, and only check them.
 
-    ``on_error(message, fix)`` is called for each violation; the caller
-    decides whether that blocks the export. Nothing here changes the mesh:
-    putting the weights right is :func:`repair_skin_weights`' job, run from
-    the panel, in the scene, where it can be seen and undone.
+    ``on_error(message, fix)`` is called once for each rule the mesh breaks,
+    with how many vertices break it and one of them for an example; every
+    one of them is listed in the console. Said once per vertex, a single
+    slip filled the report with dozens of the same message, and whatever
+    had caused them was pushed out of sight. The caller decides whether
+    that blocks the export. Nothing here changes the mesh: putting the
+    weights right is :func:`repair_skin_weights`' job, run from the panel,
+    in the scene, where it can be seen and undone.
+
+    A vertex short of one because part of its weight sits in a vertex group
+    that names no joint - one renamed, or left behind by a deleted joint -
+    is put down to that group, named once: renaming it is what makes those
+    vertices whole, and Fix Weights would hand the lost part to the mesh
+    frame instead.
+
+    *base* is the skinned mesh *obj* is a detail level of, where it is one:
+    every level is written against its base's armature, so that is the one
+    its weights are read against.
     """
-    armature = find_armature(obj)
+    level_of = base if base is not None and base is not obj else None
+    armature = find_armature(level_of if level_of is not None else obj)
     if armature is None:
+        return
+    # A binding that cannot be read - no Armature modifier, a Vertex Group
+    # field naming nothing, a share that is also a joint's - is said once,
+    # and the vertices are not gone through: every one of them would only
+    # say it again. A mesh's own binding is checked before it gets here, so
+    # what is said here is a detail level's, which is written from its own
+    # vertex groups and refused the way its base would be.
+    problem = binding_problem(obj, armature, level_of)
+    if problem is not None:
+        on_error(*problem)
         return
 
     setting = _WeightSetting(obj, armature)
-    mesh_frame = setting.mesh_frame
-    parent_of = setting.parent_of
+    if _share_turned_round(obj, setting, on_error):
+        return
 
-    for vertex_index, vertex in enumerate(obj.data.vertices):
+    broken, lost = _weight_faults(obj, setting)
+    for name, vertices in lost.items():
+        index, influences, held = vertices[0]
+        cause, fix = _unwritten_group(setting, name, obj)
+        their = "its" if len(vertices) == 1 else "their"
+        on_error(
+            f"'{obj.name}': {_vertices(len(vertices), 'has', 'have')} part of "
+            f"{their} weight in the vertex group '{name}', which {cause}, so "
+            f"that part is not written and {their} weights do not add up to "
+            f"one (vertex {index}: "
+            f"{_weights_said(setting, influences, held)}).",
+            fix)
+        _list_vertices(report, obj, f"the vertices with weight in '{name}'",
+                       setting, vertices)
+
+    crowded = broken["crowded"]
+    if crowded:
+        index, influences = crowded[0]
+        on_error(
+            f"'{obj.name}': {_vertices(len(crowded), 'has', 'have')} more "
+            f"than {MAX_INFLUENCES} joint influences, but the format allows "
+            f"{MAX_INFLUENCES} - a joint, and its parent or the mesh frame "
+            f"(vertex {index}: {_weights_said(setting, influences)}).",
+            FIX_WEIGHTS_FIX)
+        _list_vertices(report, obj, "the vertices with more than "
+                       f"{MAX_INFLUENCES} influences", setting, crowded)
+
+    unpaired = broken["unpaired"]
+    if unpaired:
+        index, influences = unpaired[0]
+        on_error(
+            f"'{obj.name}': {_vertices(len(unpaired), 'is', 'are')} weighted "
+            f"to two influences that are not a direct parent-child pair, and "
+            f"the format can only blend a joint with its own parent - the "
+            f"mesh frame, for a joint at the top of the skeleton (vertex "
+            f"{index}: {_weights_said(setting, influences)}).",
+            FIX_WEIGHTS_FIX)
+        _list_vertices(report, obj, "the vertices weighted to a pair that is "
+                       "not a joint and its parent", setting, unpaired)
+
+    short = broken["total"]
+    if short:
+        # Blender's armature scales a vertex's weights to add up before it
+        # moves the vertex; the game uses them as they are, giving whatever
+        # is missing to the joint's parent. So a vertex that looks right in
+        # Blender would move differently in game.
+        index, influences = short[0]
+        totals = [sum(weight for _name, weight in each)
+                  for _index, each in short]
+        low, high = f"{min(totals):.2f}", f"{max(totals):.2f}"
+        spread = (f"totaling {low}" if len(short) == 1 else
+                  f"each totaling {low}" if low == high
+                  else f"totaling from {low} to {high}")
+        on_error(
+            f"'{obj.name}': {_vertices(len(short), 'has', 'have')} joint "
+            f"weights whose total is not 1.0 ({spread}; vertex {index}: "
+            f"{_weights_said(setting, influences)}). Blender scales them to "
+            f"add up; the game uses them as they are and gives whatever is "
+            f"missing to the joint's parent.",
+            FIX_WEIGHTS_FIX)
+        _list_vertices(report, obj, "the vertices whose weights do not add "
+                       "up to one", setting, short)
+
+
+def _vertices(count, one, many):
+    """"1 vertex has" or "42 vertices have"."""
+    return f"1 vertex {one}" if count == 1 else f"{count:,} vertices {many}"
+
+
+def _rule_broken(setting, influences):
+    """Which weight rule a vertex with *influences* breaks, or ``None``.
+
+    ``"crowded"`` for more influences than the format holds, ``"unpaired"``
+    for two that are not a joint and its own parent, ``"total"`` for weights
+    that do not add up to one - checked in that order, the order Fix Weights
+    puts them right in.
+    """
+    if not influences:
+        return None         # unweighted: the engine binds it to the mesh frame
+    if len(influences) > MAX_INFLUENCES:
+        return "crowded"
+    if len(influences) == MAX_INFLUENCES:
+        (name_a, _weight_a), (name_b, _weight_b) = influences
+        if not (setting.parent_of.get(name_a) == name_b
+                or setting.parent_of.get(name_b) == name_a):
+            return "unpaired"
+    if len(influences) == 1 and influences[0][0] in setting.mesh_frame:
+        return None         # bound to the mesh frame alone, which is whole
+    if abs(sum(weight for _name, weight in influences) - 1.0) > WEIGHT_TOLERANCE:
+        return "total"
+    return None
+
+
+def _unwritten_indices(obj, setting):
+    """``{group index: name}`` for the vertex groups whose paint is not
+    written: those naming no joint. The group the Armature modifier keeps for
+    the mesh frame and the morph regions are not among them - they are read
+    for what they are."""
+    regions = {group.vertex_group
+               for group in getattr(obj, "ls3d_morph_groups", ())
+               if group.vertex_group}
+    return {group.index: group.name for group in obj.vertex_groups
+            if group.name not in setting.bone_names
+            and group.index != setting.share_index
+            and group.name not in regions}
+
+
+def _weight_faults(obj, setting):
+    """Every vertex of *obj* that breaks a weight rule, sorted by its cause.
+
+    ``(broken, lost)``. *broken* is ``{rule: [(vertex index, influences)]}``
+    for the three rules (see :func:`_rule_broken`). *lost* is ``{group name:
+    [(vertex index, influences, held)]}`` for the vertices whose joint
+    weights fall short of one while part of their weight sits in a group
+    whose paint is not written - *held*, ``[(group name, weight)]`` - put
+    down to the group holding most of it: that group is what they are short
+    by, and saying so explains them better than their totals do.
+    """
+    unwritten = _unwritten_indices(obj, setting)
+    broken = {"crowded": [], "unpaired": [], "total": []}
+    lost = {}
+    for vertex in obj.data.vertices:
         influences = setting.influences_of(vertex)
-        if not influences:
-            continue        # unweighted: the engine binds it to the mesh frame
-
-        # ── at most two influences ────────────────────────────────────────────
-        if len(influences) > MAX_INFLUENCES:
-            listing = ", ".join(f"'{n}' ({w:.4f})" for n, w in influences)
-            on_error(
-                f"'{obj.name}', vertex {vertex_index}: {len(influences)} joint "
-                f"influences, but the format allows {MAX_INFLUENCES}: {listing}.",
-                FIX_WEIGHTS_FIX)
+        rule = _rule_broken(setting, influences)
+        if rule is None:
             continue
-
-        # ── a pair must be parent and child ───────────────────────────────────
-        if len(influences) == MAX_INFLUENCES:
-            (name_a, _weight_a), (name_b, _weight_b) = influences
-            related = (parent_of.get(name_a) == name_b
-                       or parent_of.get(name_b) == name_a)
-            if not related:
-                on_error(
-                    f"'{obj.name}', vertex {vertex_index}: weighted to "
-                    f"'{name_a}' and '{name_b}', which are not a direct "
-                    f"parent-child pair.",
-                    FIX_WEIGHTS_FIX)
+        if rule == "total":
+            held = [(unwritten[entry.group], entry.weight)
+                    for entry in vertex.groups
+                    if entry.group in unwritten and entry.weight > EPSILON]
+            if held and sum(weight for _name, weight in influences) < 1.0:
+                name = max(held, key=lambda pair: pair[1])[0]
+                lost.setdefault(name, []).append(
+                    (vertex.index, influences, held))
                 continue
+        broken[rule].append((vertex.index, influences))
+    return broken, lost
 
-        # ── weights must total 1.0 ────────────────────────────────────────────
-        total = sum(weight for _, weight in influences)
-        listing = ", ".join(f"'{n}' ({w:.4f})" for n, w in influences)
 
-        if len(influences) == 1 and influences[0][0] in mesh_frame:
-            continue        # bound to the mesh frame alone, which is whole
+def _weights_said(setting, influences, held=()):
+    """A vertex's weights in words: "0.79 on 'l_elbow', 0.21 on 'hand_L'".
 
-        if abs(total - 1.0) > WEIGHT_TOLERANCE:
-            # Blender's armature scales a vertex's weights to add up before it
-            # moves the vertex; the game uses them as they are, giving whatever
-            # is missing to the joint's parent. So a vertex that looks right in
-            # Blender would move differently in game. Reported per vertex
-            # rather than stopping at the first one, so a single pass tells you
-            # everything that needs fixing.
-            on_error(
-                f"'{obj.name}', vertex {vertex_index}: joint weights total "
-                f"{total:.6f}, not 1.0. Influences: {listing}. Blender scales "
-                f"them to add up; the game uses them as they are, and gives "
-                f"whatever is missing to the joint's parent.",
-                FIX_WEIGHTS_FIX)
+    What it keeps with the mesh frame is said as that, not as a joint.
+    """
+    said = []
+    kept = None
+    for name, weight in influences:
+        if name in setting.mesh_frame:
+            kept = weight
+        else:
+            said.append(f"{weight:.2f} on '{name}'")
+    said += [f"{weight:.2f} on '{name}'" for name, weight in held]
+    text = ", ".join(said)
+    if kept is not None:
+        text += f", with {kept:.2f} kept with the mesh frame"
+    return text
+
+
+def _list_vertices(report, obj, heading, setting, vertices):
+    """Every vertex a weight message is about, in the console only: the
+    message itself names how many, and one."""
+    report.info(f"'{obj.name}': {heading}:")
+    for index, influences, *held in vertices:
+        report.info(f"    vertex {index}: "
+                    f"{_weights_said(setting, influences, *held)}")
+
+
+def _unwritten_group(setting, name, obj):
+    """``(what group *name* is, the fix)`` for a group of *obj* naming no
+    joint.
+
+    A Biped's bone name says which joint it was meant for, and so, often,
+    does a name like 'hand_L'. One of the game's own joint names that the
+    skeleton no longer has is a joint deleted with its paint left behind,
+    and no rename brings that back. A group called like the one an imported
+    character keeps the body's own share in, with the Armature modifier's
+    Vertex Group field cleared, is that share, let go.
+    """
+    joints = setting.bone_names
+    hands_on = ("gives the missing part to the mesh frame"
+                if setting.share is not None
+                else "scales each vertex's joint weights up to one")
+    if name in PERSON_JOINTS and name not in joints:
+        return ("names a joint this skeleton no longer has",
+                f"Put the joint '{name}' back if it was removed by mistake "
+                f"(Ctrl+Z undoes it). If it is gone for good, delete the "
+                f"group '{name}' as well and press Fix Weights, which "
+                f"{hands_on}.")
+    if setting.share is None and name == C.CHARACTER_MESH_NAME:
+        return ("names no joint - it is the group an imported character "
+                "keeps the body's own share in, but the Vertex Group field "
+                "of the Armature modifier does not name it",
+                f"Set the Vertex Group field of the Armature modifier on "
+                f"'{obj.name}' to '{name}' and turn Invert on, and these "
+                f"vertices are whole again.")
+    if _BIPED.match(name):
+        cause = ("is named like the bones of a 3ds Max Biped and names no "
+                 "joint of this skeleton")
+        closest = _biped_joint(name, joints)
+    else:
+        cause = "names no joint"
+        closest = _closest_joint(name, joints)
+    if closest and closest in setting.group_name.values():
+        rename = (f"Merge '{name}' into '{closest}', the group of the joint "
+                  f"it belongs on ({_MERGE_HOW}), then delete '{name}', and "
+                  f"these vertices are whole again.")
+    elif closest:
+        rename = (f"Rename '{name}' to '{closest}', the joint it belongs on, "
+                  f"and these vertices are whole again.")
+    else:
+        rename = (f"Rename '{name}' after the joint it is for, and these "
+                  f"vertices are whole again.")
+    return cause, (f"{rename} If that weight belongs to no joint, delete "
+                   f"'{name}' and press Fix Weights, which {hands_on}.")
+
+
+def _closest_joint(name, joints):
+    """The joint *name* most likely means - 'l_hand' for 'hand_L' - or
+    ``None`` when none comes close."""
+    words = _name_words(name)
+    same = [joint for joint in joints if _name_words(joint) == words]
+    if len(same) == 1:
+        return same[0]
+    import difflib
+    close = difflib.get_close_matches(name.lower(), sorted(joints), n=1,
+                                      cutoff=0.8)
+    return close[0] if close else None
+
+
+#: How a name says which side it is on.
+_SIDE_WORDS = {"l": "l", "left": "l", "r": "r", "right": "r"}
+
+
+def _name_words(name):
+    """The words of a name, in no order, sides spelled one way: 'hand_L',
+    'hand.L', 'LeftHand' and 'l_hand' all come out the same."""
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
+    return frozenset(_SIDE_WORDS.get(word, word)
+                     for word in re.split(r"[^a-z0-9]+", spaced.lower())
+                     if word)
+
+
+def _quoted(names, limit=None):
+    """'a', 'b' and 'c' - with "and N more" past *limit*."""
+    names = [f"'{name}'" for name in names]
+    if limit is not None and len(names) > limit:
+        return ", ".join(names[:limit]) + f" and {len(names) - limit} more"
+    if len(names) < 2:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _share_turned_round(obj, setting, on_error):
+    """The modifier's Vertex Group read with Invert off, against the paint.
+
+    That way around the group holds how far each vertex follows its joints,
+    and a vertex outside it stays wholly with the mesh frame. A vertex
+    painted on a joint and left out of the group then follows its joint and
+    the mesh frame both - every one of them over-weighted, and each said on
+    its own, with a fix (Fix Weights) that refuses to work this way around.
+    So the setting is named once, and the vertices are not gone through.
+    True when it was.
+    """
+    if setting.share is None or setting.inverted:
+        return False
+    share = setting.share_index
+    outside = 0
+    holds = False
+    for vertex in obj.data.vertices:
+        in_share = next((entry.weight for entry in vertex.groups
+                         if entry.group == share), 0.0)
+        holds = holds or in_share > EPSILON
+        if in_share > EPSILON:
             continue
-
-        if total < EPSILON:
-            report.warn(
-                f"'{obj.name}', vertex {vertex_index}: joint weights total zero; "
-                f"it will bind to the mesh frame.")
+        if any(setting.group_name.get(entry.group) in setting.bone_names
+               and entry.weight > EPSILON for entry in vertex.groups):
+            outside += 1
+    if not outside:
+        return False
+    name = setting.share_name
+    on_error(
+        f"'{obj.name}': the Vertex Group field of its Armature modifier names "
+        f"'{name}' with Invert off. That way around a vertex follows its joints "
+        f"only as far as it is in '{name}', and {outside:,} vertices with "
+        f"weight on a joint are not in it"
+        + (" - it holds no vertices at all" if not holds else "")
+        + ", so each would follow its joints and the mesh frame both.",
+        f"Clear the Vertex Group field of the Armature modifier on "
+        f"'{obj.name}' if no vertex should stay partly with the mesh frame. If "
+        f"some should, turn Invert on and put in '{name}' how much each of "
+        f"those stays with the mesh frame, the way the import sets it up.")
+    return True
 
 
 
 #: Below this a total counts as one, matching the rule's own reading, so what
 #: the repair leaves behind is what the check accepts.
 TOTAL_TOLERANCE = 1e-6
+
+
+def weights_refusal(obj, armature):
+    """Why Fix Weights must leave *obj*'s weights as they are, or ``None``.
+
+    Asked of every mesh before any is changed, so that a refusal leaves the
+    whole selection as it was rather than half of it put right.
+    """
+    # With the binding unread, the share would be put in the wrong group or
+    # in none, and every total settled against it would be wrong.
+    problem = binding_problem(obj, armature)
+    if problem is not None:
+        message, fix = problem
+        return f"{message} {fix}"
+    setting = _WeightSetting(obj, armature)
+    if setting.share is not None and not setting.inverted:
+        return (f"'{obj.name}' holds its share of the mesh the other way "
+                f"around - the Armature modifier's Invert is off - and a weight "
+                f"cannot be set that way. Turn Invert on, which is how a share "
+                f"is normally kept, then try again.")
+    # Weight left in a group that names no joint is what those vertices are
+    # short by. Settling their totals would hand it to the mesh frame for
+    # good, where renaming the group gives it back to its joint.
+    _broken, lost = _weight_faults(obj, setting)
+    if lost:
+        name, vertices = next(iter(lost.items()))
+        cause, fix = _unwritten_group(setting, name, obj)
+        their = "its" if len(vertices) == 1 else "their"
+        return (f"'{obj.name}': {_vertices(len(vertices), 'has', 'have')} "
+                f"part of {their} weight in the vertex group '{name}', which "
+                f"{cause}. {fix}")
+    return None
 
 
 def repair_skin_weights(obj, armature):
@@ -200,13 +505,10 @@ def repair_skin_weights(obj, armature):
     had to change.
     """
     counts = {"influences": 0, "pairs": 0, "totals": 0}
+    refusal = weights_refusal(obj, armature)
+    if refusal is not None:
+        return counts, refusal
     setting = _WeightSetting(obj, armature)
-    if setting.share is not None and not setting.inverted:
-        return counts, (
-            f"'{obj.name}' holds its share of the mesh the other way round - "
-            f"the Armature modifier's Invert is off - and a weight cannot be "
-            f"set that way. Turn Invert on, which is how a share is normally "
-            f"kept, then try again.")
 
     groups = obj.vertex_groups
     for vertex_index, vertex in enumerate(obj.data.vertices):
@@ -383,6 +685,79 @@ def face_sector_normals_inward(obj):
     return True
 
 
+def face_normals_outward(obj):
+    """Turn a closed convex mesh whose faces all point in back out.
+
+    The way back from :func:`face_sector_normals_inward`, for a mesh that was
+    turned inward by picking Sector and is a sector no longer: anything else
+    shows its outside, and a mesh left inward shows its inside and hides the
+    rest. Only a mesh exactly as that flip leaves it - closed, convex, every
+    face in - is turned. Returns True if it flipped.
+    """
+    import bmesh
+
+    if obj is None or obj.type != "MESH" or obj.mode != "OBJECT":
+        return False
+    open_edges, faces, inward_ok, outward_ok = _volume_report(
+        obj, CONVEX_TOLERANCE)
+    if open_edges or faces < MIN_SECTOR_FACES or outward_ok or not inward_ok:
+        return False
+
+    mesh = bmesh.new()
+    try:
+        mesh.from_mesh(obj.data)
+        bmesh.ops.reverse_faces(mesh, faces=mesh.faces[:])
+        mesh.to_mesh(obj.data)
+    finally:
+        mesh.free()
+    obj.data.update()
+    return True
+
+
+def _refuse_too_few_faces(obj, faces, fail):
+    """A sector too small to hold a room - often a portal that is not one.
+
+    A portal is told apart by its name, its parent and its frame type
+    together, and with any of them off it is taken for a sector, which a
+    single flat face cannot be. Said for what it most likely is.
+    """
+    parent = obj.parent
+    try:
+        parent_type = int(parent.ls3d_frame_type) if parent else None
+    except (AttributeError, TypeError, ValueError):
+        parent_type = None
+    in_sector = (parent is not None and parent.type == "MESH"
+                 and parent_type == C.FRAME_SECTOR)
+    if re.search(C.PORTAL_SUFFIX_PATTERN, obj.name, re.IGNORECASE):
+        where = (f"hangs from '{parent.name}', which is not a sector"
+                 if parent is not None else "hangs from nothing")
+        fail(f"'{obj.name}' is named as a portal but {where}, so it is taken "
+             f"for a sector, and with {faces} face(s) it does not enclose a "
+             f"volume.",
+             fix="Parent it to the sector it opens out of and keep its frame "
+                 "type Sector.")
+    elif in_sector:
+        used = set()
+        for child in parent.children:
+            match = re.search(r"_portal(\d+)$", child.name, re.IGNORECASE)
+            if match:
+                used.add(int(match.group(1)))
+        number = 1
+        while number in used:
+            number += 1
+        fail(f"'{obj.name}' is set to Sector under the sector '{parent.name}' "
+             f"and has only {faces} face(s), so it looks like a portal, but a "
+             f"portal's name has to end in _portal and a number.",
+             fix=f"Rename it to '{parent.name}_portal{number}', or select "
+                 f"'{parent.name}' and add portals with Add > 4DS > Portal, "
+                 f"which names them for you.")
+    else:
+        fail(f"Sector '{obj.name}' has {faces} face(s) and does not enclose a "
+             f"volume.",
+             fix=f"Give it at least {MIN_SECTOR_FACES} faces that close around "
+                 f"the room.")
+
+
 def validate_sector(obj, fail, warn):
     """A sector must be a closed, convex volume with inward-facing normals.
 
@@ -408,9 +783,7 @@ def validate_sector(obj, fail, warn):
              fix="Give the sector a closed convex mesh, or delete it.")
         return
     if faces < MIN_SECTOR_FACES:
-        fail(f"Sector '{obj.name}' has {faces} face(s) and does not enclose a "
-             f"volume.",
-             fix=f"A sector needs at least {MIN_SECTOR_FACES} faces.")
+        _refuse_too_few_faces(obj, faces, fail)
         return
     if open_edges:
         fail(f"Sector '{obj.name}' is not a closed mesh ({open_edges} open "
@@ -526,10 +899,16 @@ def validate_lens_flare(obj, entries, fail, warn):
     draws nothing at all.
     """
     if not entries:
-        fail(f"Lens flare '{obj.name}' has no elements, so it would draw "
-             f"nothing.",
-             fix="Add at least one element in the Lens Flare panel and give it "
-                 "a material.")
+        # Said by its shape, since that is what made it a flare: a light
+        # whose Display As was changed to Sphere lands here with nothing in
+        # it, and a message about elements alone never says why.
+        light_shape = C.LIGHT_EMPTY_DISPLAY.replace("_", " ").title()
+        fail(f"'{obj.name}' is drawn as a Sphere, which makes it a lens "
+             f"flare, and a lens flare with no elements draws nothing.",
+             fix=f"If '{obj.name}' is meant to be a light, set its Display As "
+                 f"back to {light_shape}. Otherwise add elements under Lens "
+                 f"Flare in the 4DS Object Properties panel and give each a "
+                 f"material.")
         return
 
     missing = [number for number, (_position, material)
@@ -537,7 +916,8 @@ def validate_lens_flare(obj, entries, fail, warn):
     if missing:
         listed = ", ".join(str(n) for n in missing)
         fail(f"Lens flare '{obj.name}' element(s) {listed} have no material.",
-             fix="Pick a material for every element in the Lens Flare panel.")
+             fix="Pick a material for every element under Lens Flare in the "
+                 "4DS Object Properties panel.")
         return
 
     if len(entries) > 1 and all(position == entries[0][0]
@@ -563,8 +943,8 @@ def validate_light(obj, light, warn):
     if lighting and not light.mode & (C.LM_REALTIME | C.LM_LIT_OBJECTS):
         warn(f"Light '{obj.name}' has neither Lights Objects nor Lights Lit "
              f"Objects on, so it lights nothing while the game is running.",
-             fix="Switch on Lights Objects, Lights Lit Objects or both in the "
-                 "Light panel's Mode box.")
+             fix="Switch on Lights Objects, Lights Lit Objects or both under "
+                 "Mode, in the Light box of the 4DS Object Properties panel.")
 
     if lighting and light.power == 0.0:
         warn(f"Light '{obj.name}' has no power, so it contributes nothing "
@@ -605,7 +985,8 @@ def validate_projector(obj, fail, warn):
     if material is None:
         fail(f"Projector '{obj.name}' has no material, so there is nothing for "
              f"it to paint with.",
-             fix="Pick a material in the Projector panel.")
+             fix="Pick a material under Projector in the 4DS Object "
+                 "Properties panel.")
         return
 
     if (getattr(material, "ls3d_diffuse_tex", None) is None
@@ -703,12 +1084,14 @@ def validate_sector_flags(obj, flags, fail):
              f"is the traversal's own recursion guard: a sector that already "
              f"has it is skipped and never entered, so the room would never "
              f"be drawn.",
-             fix="Clear Parsing under Engine Internals in the Sector panel.")
+             fix="Clear Parsing under Engine Internals, in the Sector box of "
+                 "the 4DS Object Properties panel.")
     if flags & C.SF_PREPARED:
         fail(f"Sector '{obj.name}' has the engine's Prepared bit set. The game "
              f"takes that to mean the sector's one-time setup already ran and "
              f"skips it, so no occluder is built from the hull.",
-             fix="Clear Prepared under Engine Internals in the Sector panel.")
+             fix="Clear Prepared under Engine Internals, in the Sector box of "
+                 "the 4DS Object Properties panel.")
 
 
 def validate_portal_flags(name, flags, warn):
@@ -718,7 +1101,8 @@ def validate_portal_flags(name, flags, warn):
              f"cleared while an occluder pass runs over the sector, so in a "
              f"sector with no occluders the portal stays blocked and nothing "
              f"is drawn through it.",
-             fix="Clear Occluded under Engine Internals in the Portal panel.")
+             fix="Clear Occluded under Engine Internals, in the Portal box of "
+                 "the 4DS Object Properties panel.")
 
 
 # ── Mirrors ───────────────────────────────────────────────────────────────────
@@ -818,8 +1202,8 @@ def validate_mirror_view_box(obj, center, axes, fail, warn):
     if flat:
         fail(f"Mirror '{obj.name}' has a view box with no {', '.join(flat)} "
              f"axis, so it is not a box the game can look into.",
-             fix="Set the view box in the mirror's 4DS panel, or press Fit "
-                 "View Box.")
+             fix="Set the view box under View Box in the 4DS Object "
+                 "Properties panel, or press Fit View Box there.")
         return
     reach = sum(abs(axis[1]) for axis in axes)
     if center[1] + reach <= 0.0:
@@ -847,12 +1231,74 @@ def validate_text_length(label, text, fail):
     format's ceiling. Past it the string would be cut, and a cut frame name
     silently breaks everything that refers to the frame by name.
     """
+    _validate_text_letters(label, text, fail)
     length = text_length(text)
     if length <= C.MAX_STRING_BYTES:
         return
-    fail(f"{label} is {length} bytes long, and the format allows "
-         f"{C.MAX_STRING_BYTES}.",
-         fix=f"Shorten it by {length - C.MAX_STRING_BYTES} bytes or more.")
+    # Every letter the file can store takes one byte, so the byte count is
+    # the letter count - and letters are what the person can count.
+    most = C.MAX_STRING_BYTES
+    if "texture name" in label:
+        fix = (f"Rename the image file to {most} letters or fewer, then pick "
+               f"it again in the material.")
+    elif label.startswith("User props"):
+        fix = f"Shorten the user props to {most} letters or fewer."
+    else:
+        fix = f"Rename it to {most} letters or fewer."
+    verb = "are" if label.startswith("User props") else "is"
+    fail(f"{label} {verb} {length} letters long, and the format holds {most}.",
+         fix=fix)
+
+
+#: How many of the letters a model cannot store are named in the message.
+_LETTERS_SHOWN = 8
+
+
+def _validate_text_letters(label, text, fail):
+    """Refuse text with letters the model's single-byte text cannot store.
+
+    The file keeps its text in the Central European Windows code page, which
+    has the Latin alphabet with Czech, Polish, German and other Central
+    European accents, and no Cyrillic, Greek or Asian letters, nor some
+    Western accents such as the grave. Such a letter would be written as a
+    question mark: a frame the game then cannot find by its name, or a
+    texture it looks for under a name no file has. What the text is - a
+    frame's name, its user props or a texture's file name - is read from
+    *label*, which says so.
+    """
+    missing = []
+    for letter in text:
+        if letter in missing:
+            continue
+        try:
+            letter.encode(C.STRING_ENCODING)
+        except UnicodeEncodeError:
+            missing.append(letter)
+    if not missing:
+        return
+    letters = ", ".join(missing[:_LETTERS_SHOWN])
+    if len(missing) > _LETTERS_SHOWN:
+        letters += f" and {len(missing) - _LETTERS_SHOWN} more"
+    allowed = "Latin letters, digits and common punctuation"
+    fine = "Central European letters such as č or ř are fine"
+    stored = "stored in the Central European Windows character set"
+    if "texture name" in label:
+        written = text.encode(C.STRING_ENCODING, errors="replace").decode(
+            C.STRING_ENCODING)
+        fail(f"{label} has letters a model file cannot store ({letters}): "
+             f"names are {stored}, so it would be written as '{written}', and "
+             f"the game finds a texture by its file name.",
+             fix=f"Rename the image file using {allowed}, then pick it again "
+                 f"in the material; {fine}.")
+    elif label.startswith("User props"):
+        fail(f"{label} use letters a model file cannot store ({letters}): "
+             f"text is {stored}, so they would be written as question marks.",
+             fix=f"Rewrite them using {allowed}; {fine}.")
+    else:
+        fail(f"{label} has letters a model file cannot store ({letters}): "
+             f"names are {stored}, so they would be written as question "
+             f"marks, and the game finds frames by name.",
+             fix=f"Rename it using {allowed}; {fine}.")
 
 
 # ── Armatures and skinned meshes ──────────────────────────────────────────────
@@ -862,71 +1308,90 @@ def _at_rest(matrix, tolerance=1e-6):
                for r in range(4) for c in range(4))
 
 
-def validate_armature(armature, skinned, fail, warn):
-    """At most one skinned mesh, and an armature the export can place.
+def moved_as_object(armature):
+    """How *armature* has been moved as an object, in words - "moved 5.39 m
+    and turned 30.0 degrees" - or ``""`` for one at rest."""
+    location, rotation, scale = object_channels(armature)
+    turned = Quaternion(rotation).normalized().angle
+    turned = min(turned, 2.0 * math.pi - turned)
+    said = []
+    if Vector(location).length > 1e-6:
+        said.append(f"moved {_distance(Vector(location).length)}")
+    if turned > 1e-6:
+        said.append(f"turned {math.degrees(turned):.1f} degrees")
+    if any(abs(value - 1.0) > 1e-6 for value in scale):
+        said.append("scaled to " + ", ".join(f"{value:.3g}" for value in scale))
+    return " and ".join(said)
+
+
+def _distance(length):
+    """A distance in words: "5.39 m", or millimeters for a small one."""
+    if length >= 0.005:
+        return f"{length:.2f} m"
+    return f"{length * 1000.0:.2g} mm"
+
+
+#: How far a skeleton with no skinned mesh may stand off what its joints hang
+#: from: its place there is worked out through a 32-bit parent compensation,
+#: which lands a rounding step off.
+STANDING_TOLERANCE = 1e-5
+
+
+def validate_armature(armature, skinned, fail, warn, standing=None,
+                      hangs_from=None, bodies=(), rigid=()):
+    """An armature the export can place, standing on the mesh it bends.
 
     An armature with no skinned mesh is a skeleton of joints alone, which the
-    game ships too; it stands for no frame, so it has to stand at the model's
-    origin. With one, the armature stands where the mesh's frame is and holds
-    that in its Delta Transform, and the vertex group holding the mesh's own
-    share cannot also be a joint's.
+    game ships too; it stands for no frame, and its joints hang straight from
+    what it hangs from, so it has to stand exactly there. With one, the
+    armature stands where the mesh's frame is and holds that in its Delta
+    Transform.
 
     Either way the armature's own location, rotation and scale are for the
     body's movement - what the game's character animations key on the mesh
     frame - and at rest they move nothing. A move left on them would be
     written nowhere, so rather than write a skeleton standing somewhere it is
     not, the export says so.
-    """
-    location, rotation, scale = object_channels(armature)
-    if not own_channels_at_rest(armature):
-        turned = Quaternion(rotation).normalized().angle
-        done = [word for word, yes in (
-            ("moved", Vector(location).length > 1e-6),
-            ("turned", min(turned, 2.0 * math.pi - turned) > 1e-6),
-            ("scaled", any(abs(v - 1.0) > 1e-6 for v in scale))) if yes]
-        fail(f"Armature '{armature.name}' has been {' and '.join(done)} as an "
-             f"object, and that is written nowhere: its own location, "
-             f"rotation and scale are left for the body's movement and move "
-             f"nothing at rest. Where it stands is its mesh frame's place, "
-             f"which it keeps in its Delta Transform.",
-             fix="Clear its transform (Object > Clear > Location, Rotation "
-                 "and Scale). To stand a character's armature at its default "
-                 "mesh origin, where it is now, press Set Default Mesh Origin "
-                 "in the 4DS Model sidebar tab.")
-        return
-    if not skinned and armature.parent is None and not _at_rest(
-            armature.matrix_basis):
-        fail(f"Armature '{armature.name}' has no skinned mesh, so it stands "
-             f"for no frame and its joints hang from the model itself - but "
-             f"its Delta Transform stands it off the model's origin, and that "
-             f"would be written nowhere.",
-             fix="Give it the character mesh it is for - named 'base', with "
-                 "an Armature modifier pointing at this armature - and the "
-                 "Delta Transform becomes that mesh's frame. For a skeleton "
-                 "meant to stand on its own, clear the Delta Transform in "
-                 "its Object properties instead.")
-        return
 
-    if len(skinned) > 1:
-        names = ", ".join(f"'{o.name}'" for o in skinned)
-        fail(f"Armature '{armature.name}' has {len(skinned)} skinned meshes "
-             f"({names}); only one is allowed.",
-             fix="Remove or reparent the extra skinned meshes.")
+    For an armature with no skinned mesh being written, *standing* is where
+    it stands against what its joints would hang from, as ``(location,
+    rotation, scale)``, and *hangs_from* names that frame (``None`` for the
+    model's origin). *bodies* holds ``(mesh, in this scene, its collections)``
+    for each skinned mesh bound to it that is not being written; *rigid* the
+    meshes being written with an Armature modifier on it whose visual type
+    does not bend. More than one skinned mesh is refused, and named, where
+    the frames are put in order.
+    """
+    character = bool(skinned or bodies)
+    done = moved_as_object(armature)
+    if done:
+        if character:
+            fail(f"Armature '{armature.name}' has been {done} as an object, "
+                 f"and that is written nowhere: a character's place in its "
+                 f"model is the armature's Delta Transform, and the "
+                 f"armature's own location, rotation and scale are left for "
+                 f"the game's animations.",
+                 fix="If it was moved by mistake, clear it (Object > Clear > "
+                     "Location, Rotation and Scale) and it goes back where "
+                     "the model has it. To keep it where it is, press Set "
+                     "Default Mesh Origin in the 4DS Model tab: the move goes "
+                     "into the Delta Transform and nothing moves on screen.")
+        else:
+            fail(f"Armature '{armature.name}' has been {done} as an object, "
+                 f"and that is written nowhere: it has no skinned mesh, so it "
+                 f"stands for no frame and its joints are written from where "
+                 f"the armature stands at rest.",
+                 fix=_standing_fix(armature, hangs_from))
         return
 
     if not skinned:
+        _validate_bodiless(armature, fail, warn, standing, hangs_from, bodies,
+                           rigid)
+        return
+    if len(skinned) > 1:
         return
 
     skin = skinned[0]
-    held = share_group(skin, armature)
-    if held is not None and held[0].name in armature.data.bones:
-        fail(f"The Armature modifier of '{skin.name}' holds the mesh's own "
-             f"share in the vertex group '{held[0].name}', which is also the "
-             f"group of the joint of that name. One group cannot be both.",
-             fix="Rename the group the modifier names, and set the "
-                 "modifier's Vertex Group to it.")
-        return
-
     space = JointSpace(armature, skin)
     below = sum(1 for joint in space.joints() if space.below_mesh(joint))
     if below > C.MAX_SKIN_JOINTS:
@@ -938,6 +1403,228 @@ def validate_armature(armature, skinned, fail, warn):
              fix=f"Keep {C.MAX_SKIN_JOINTS} joints or fewer below the mesh.")
         return
     validate_character_frame(armature, skin, space, warn)
+    validate_character_joints(armature, skin, warn)
+
+
+def _validate_bodiless(armature, fail, warn, standing, hangs_from, bodies,
+                       rigid):
+    """An armature with no skinned mesh being written.
+
+    Its joints are measured from the armature and hang straight from what
+    it hangs from, so wherever it stands off that is lost. Where its body is
+    only left out - not selected, or kept in a collection outside the scene
+    - the skeleton goes out alone, and that is said rather than refused: it
+    may be what was meant. A mesh it bends but set as a rigid visual type is
+    the body it was meant to have, and is named as such.
+    """
+    off = _standing_off(armature, standing)
+    onto = f"'{hangs_from}'" if hangs_from else "the model's origin"
+    if bodies:
+        mesh, in_scene, collections = bodies[0]
+        if in_scene:
+            why = "is not selected"
+            fix = (f"Select '{mesh.name}' as well, or turn off Selected "
+                   f"Objects Only.")
+        else:
+            if collections:
+                why = (f"is only in the collection '{collections[0]}', which "
+                       f"is not in this scene")
+                fix = (f"Link '{collections[0]}' into the scene so the "
+                       f"character goes out whole (Outliner, Blender File "
+                       f"view: right-click the collection > Link to Scene). ")
+            else:
+                why = "is in no collection of this scene"
+                fix = (f"Link '{mesh.name}' into the scene so the character "
+                       f"goes out whole. ")
+            fix += (f"If the character is not part of this model, delete "
+                    f"'{armature.name}' and what hangs on it from the scene.")
+        warn(f"Armature '{armature.name}' bends the mesh '{mesh.name}', but "
+             f"'{mesh.name}' {why}, so it is not written. Without its mesh "
+             f"the armature stands for no frame, and its joints are written "
+             f"hanging straight from {onto}"
+             + (f", {_distance(off)} from where they stand here." if off
+                else "."),
+             fix=fix)
+        return
+    if not off:
+        return
+    if rigid:
+        mesh = rigid[0]
+        kind = C.VISUAL_TYPE_NAMES.get(_visual_type(mesh), "a rigid visual")
+        fail(f"'{mesh.name}' has an Armature modifier pointing at "
+             f"'{armature.name}', but its visual type is {kind}, so it would "
+             f"be written as a rigid piece and '{armature.name}' would have "
+             f"no skinned mesh to stand on. Its joints would be written "
+             f"{_distance(off)} from where they stand here.",
+             fix=f"Set the visual type of '{mesh.name}' to Single Mesh in the "
+                 f"4DS Object Properties panel (Single Morph if it has shape "
+                 f"keys). For a "
+                 f"skeleton meant to stand on its own, clear the Delta "
+                 f"Transform of '{armature.name}' instead.")
+        return
+    fail(f"Armature '{armature.name}' has no skinned mesh, so it stands for "
+         f"no frame and its joints hang straight from {onto} - but it stands "
+         f"off it, and that would be written nowhere: its joints would go "
+         f"out {_distance(off)} from where they stand here.",
+         fix=_standing_fix(armature, hangs_from)
+             + " If it is a character's skeleton, give it the mesh it is for "
+               "instead - named 'base', set to Single Mesh or Single Morph, "
+               "with an Armature modifier pointing at this armature - and "
+               "where it stands becomes that mesh's frame.")
+
+
+def _visual_type(obj):
+    try:
+        return int(obj.visual_type)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _standing_off(armature, standing):
+    """How far the joints of *armature* would be written from where they
+    stand, with the armature's place against what they hang from lost - or
+    0.0 when it stands right on it."""
+    if standing is None:
+        return 0.0
+    location, rotation, scale = standing
+    rotation = Quaternion(rotation)
+    turned = rotation.normalized().angle if rotation.magnitude else math.pi
+    if (Vector(location).length <= STANDING_TOLERANCE
+            and min(turned, 2.0 * math.pi - turned) <= STANDING_TOLERANCE
+            and all(abs(value - 1.0) <= STANDING_TOLERANCE
+                    for value in scale)):
+        return 0.0
+    from mathutils import Matrix
+    place = Matrix.LocRotScale(Vector(location), rotation, Vector(scale))
+    heads = [bone.head_local for bone in armature.data.bones]
+    return max(((place @ head) - head).length
+               for head in heads) if heads else Vector(location).length
+
+
+def _standing_fix(armature, hangs_from):
+    """How to stand a skeleton with no skinned mesh right on what its joints
+    hang from, without moving them."""
+    if armature.parent is None:
+        return (f"Select '{armature.name}' and use Object > Apply > All "
+                f"Transforms: the joints stay where they are, and the "
+                f"armature stands at the model's origin, where a skeleton "
+                f"with no skinned mesh has to stand.")
+    if hangs_from:
+        return (f"Select '{armature.name}' and use Object > Apply > Parent "
+                f"Inverse, then Object > Apply > All Transforms: the joints "
+                f"stay where they are, and the armature stands right on "
+                f"'{hangs_from}', where a skeleton with no skinned mesh has to "
+                f"stand.")
+    return (f"'{armature.parent.name}' is not written, so the joints hang "
+            f"from the model's origin. Select '{armature.name}', clear its "
+            f"parent keeping its place (Alt+P > Clear and Keep "
+            f"Transformation), and use Object > Apply > All Transforms: the "
+            f"joints stay where they are, and the armature stands at the "
+            f"model's origin.")
+
+
+def binding_problem(obj, armature, level_of=None):
+    """``(message, fix)`` when what binds *obj* to *armature* cannot be read,
+    or ``None``.
+
+    The Armature modifier is what binds a mesh to its joints, and its
+    Vertex Group field says which group holds what each vertex keeps with
+    the mesh frame. Parented to the armature with no modifier, Blender does
+    not bend the mesh at all; a field naming a group the mesh does not have
+    is read by Blender as no group; and a group that is a joint's as well
+    holds two things at once. In each the weights cannot be read the way
+    they were painted, and going through them vertex by vertex would only
+    say that again for every vertex.
+
+    *level_of* is the skinned mesh *obj* is a detail level of, where it is
+    one. A level hangs from its base rather than from the armature, and is
+    written against its base's armature whatever its own modifier says.
+    """
+    modifiers = [modifier for modifier in obj.modifiers
+                 if modifier.type == "ARMATURE"]
+    binding = next((modifier for modifier in modifiers
+                    if modifier.object is armature), None)
+    kind = C.VISUAL_TYPE_NAMES.get(_visual_type(obj), "a skinned mesh")
+    opening = (f"'{obj.name}' is a detail level of the skinned mesh "
+               f"'{level_of.name}', but" if level_of is not None else
+               f"'{obj.name}' is set to {kind} and parented to "
+               f"'{armature.name}', but")
+    if binding is None:
+        elsewhere = next((modifier.object for modifier in modifiers
+                          if modifier.object is not None), None)
+        if level_of is not None and elsewhere is not None:
+            return (f"{opening} its Armature modifier points at "
+                    f"'{elsewhere.name}', and every level is written against "
+                    f"'{armature.name}', the armature that bends "
+                    f"'{level_of.name}'.",
+                    f"Set the Object of the Armature modifier on "
+                    f"'{obj.name}' to '{armature.name}'.")
+        if any(modifier.object is None for modifier in modifiers):
+            return (f"{opening} its Armature modifier has no "
+                    f"Object set. The modifier is what binds a mesh to its "
+                    f"joints: without one Blender does not bend "
+                    f"'{obj.name}'.",
+                    f"Set the Object of the Armature modifier on "
+                    f"'{obj.name}' to '{armature.name}'.")
+        return (f"{opening} has no Armature modifier. The "
+                f"modifier is what binds a mesh to its joints: without it "
+                f"Blender does not bend '{obj.name}', and nothing says which "
+                f"vertex group holds what each vertex keeps with the body "
+                f"itself.",
+                f"Add an Armature modifier to '{obj.name}' (Properties > "
+                f"Modifiers > Add Modifier > Deform > Armature) and set its "
+                f"Object to '{armature.name}'. If a vertex group holds the "
+                f"body's own share ('{C.CHARACTER_MESH_NAME}' on an imported "
+                f"character), set the modifier's Vertex Group to it and turn "
+                f"Invert on.")
+    name = binding.vertex_group
+    if not name:
+        return None
+    if obj.vertex_groups.get(name) is None:
+        return (f"The Vertex Group field of the Armature modifier on "
+                f"'{obj.name}' names '{name}', and '{obj.name}' has no vertex "
+                f"group of that name. Blender then bends every vertex fully "
+                f"with its joints, and the share kept for the body itself is "
+                f"not used.",
+                f"Set the field to the group that holds the body's own share "
+                f"('{C.CHARACTER_MESH_NAME}' on an imported character), or "
+                f"clear it if no vertex stays partly with the body.")
+    if name in armature.data.bones:
+        return (f"The Armature modifier of '{obj.name}' holds the mesh's own "
+                f"share in the vertex group '{name}', which is also the group "
+                f"of the joint of that name. One group cannot be both.",
+                f"Set the modifier's Vertex Group to the group that holds the "
+                f"body's own share ('{C.CHARACTER_MESH_NAME}' on an imported "
+                f"character), or clear it if no vertex stays partly with the "
+                f"body.")
+    return None
+
+
+def validate_character_joints(armature, skin, warn):
+    """A person's skeleton with every joint the game looks up by name.
+
+    The game finds these on a person by name: to test where a shot hits, to
+    turn the head, to place the feet and to put a weapon in the hand. The
+    shot test takes each one's place without checking it was found, so a
+    person missing one can bring the game down when it is shot at. Every
+    person the game ships has all of them; a skeleton with none of them -
+    an animal's - is not a person's, and is left alone.
+    """
+    if skin.name != C.CHARACTER_MESH_NAME:
+        return
+    joints = armature.data.bones
+    missing = [name for name in PERSON_JOINTS if name not in joints]
+    if not missing or len(missing) == len(PERSON_JOINTS):
+        return
+    warn(f"'{skin.name}' has a skeleton without {_quoted(missing, 6)}, "
+         f"{'one of the joints' if len(missing) == 1 else 'joints'} the game "
+         f"looks up by name on a person: to test where a shot hits it, to "
+         f"turn its head, to place its feet and to put a weapon in its hand. "
+         f"A person missing one can crash the game when it is shot at.",
+         fix="Name the joints as the game does: back1, back3, neck, and l_ "
+             "and r_ thigh, shin, foot, arm, elbow and hand (Add > 4DS > "
+             "Character Skeleton (preset) has them all). Renaming a joint in "
+             "Blender renames its vertex group with it.")
 
 
 def validate_character_frame(armature, skin, space, warn):
@@ -947,7 +1634,7 @@ def validate_character_frame(armature, skin, space, warn):
     standing, lower in a crouch - rather than move it from wherever it rests.
     A character whose frame rests anywhere else is carried there by every
     animation, and the whole body with it: one resting at its feet floats a
-    metre up. So for a skeleton with Tommy's joints, the frame is measured
+    meter up. So for a skeleton with Tommy's joints, the frame is measured
     against Tommy's.
     """
     if skin.name != C.CHARACTER_MESH_NAME or armature.parent_type == "BONE":
@@ -958,7 +1645,6 @@ def validate_character_frame(armature, skin, space, warn):
         return
     from ..common import convert
     from .character_preset import BASE_POSITION
-    from .character_preset import ORIGIN_FROM_THIGHS
     from .joint_space import default_mesh_origin
     tommy = Vector(convert.to_blender_vector(BASE_POSITION))
     location = Vector(mesh_frame_channels(armature)[0])
@@ -970,12 +1656,16 @@ def validate_character_frame(armature, skin, space, warn):
     # the character itself is what sits off.
     own = default_mesh_origin(armature)
     if own is not None and (own - tommy).length > MESH_FRAME_DRIFT:
-        hips = tommy - Vector(convert.to_blender_vector(ORIGIN_FROM_THIGHS))
-        fix = (f"Its hips sit {(own - tommy).length:.2f} m from where Tommy's "
-               f"do. Move or scale the character so they match - {hips.z:.2f} "
-               f"m up - then press Set Default Mesh Origin in the 4DS Model "
-               f"sidebar tab; or keep it, and it is carried off by that much "
-               f"in the game's own animations.")
+        # Said along the axes, which is how the character is moved back.
+        off = own - tommy
+        along = [f"{abs(value):.2f} m along {'+' if value > 0 else '-'}{axis}"
+                 for axis, value in zip("XYZ", off) if abs(value) >= 0.005]
+        along = (", ".join(along[:-1]) + " and " + along[-1]
+                 if len(along) > 1 else "".join(along))
+        fix = (f"Its hips sit {along} from where Tommy's do. Move or scale "
+               f"the character so they match, then press Set Default Mesh "
+               f"Origin in the 4DS Model tab; or keep it, and the game's own "
+               f"animations carry it off by that much.")
     else:
         fix = ("Select the character and press Set Default Mesh Origin in "
                "the 4DS Model sidebar tab.")
@@ -1007,6 +1697,7 @@ def validate_influence_boxes(armature, skinned, fail, warn):
     joint holds one box, which is all there is room for on it.
     """
     painted = painted_on(armature, skinned)
+    boxless = []
     for bone in armature.data.bones:
         box = influence.box_of(armature, bone.name)
         if box is None:
@@ -1014,74 +1705,329 @@ def validate_influence_boxes(armature, skinned, fail, warn):
                 warn(f"Joint '{bone.name}' has no influence box, so it is "
                      f"written the box a new joint is made with. Its weights "
                      f"are the painted ones either way.",
-                     fix="Press Add Influence Box in the joint panel to give "
-                         "it one of its own.")
+                     fix="Select the joint in Pose Mode and press Add "
+                         "Influence Box in the 4DS Object Properties panel "
+                         "to give it one of its own.")
+            elif not skinned:
+                # A skeleton bending no mesh has nothing to paint, and its
+                # box moves nothing - but the file still holds one. Said
+                # once for the armature, whose one button gives every joint
+                # its box.
+                boxless.append(bone.name)
             else:
                 fail(f"Joint '{bone.name}' has no influence box and no weights "
                      f"painted, so there is nothing to weight it from.",
-                     fix="Paint its weights, or press Add Influence Box in the "
-                         "joint panel and fit the box around what it moves.")
+                     fix="Paint its weights, or select the joint in Pose Mode, "
+                         "press Add Influence Box in the 4DS Object "
+                         "Properties panel and fit the box around what it "
+                         "moves.")
             continue
         if influence.is_flat(box) and bone.name not in painted:
             fail(f"Joint '{bone.name}' has no weights painted, and its "
                  f"influence box has an axis of no length, so no weights can "
                  f"be made from it.",
-                 fix="Give the box a size along that axis in the joint panel, "
-                     "or paint the joint's weights.")
+                 fix="Give the box a size along that axis under Influence Box "
+                     "in the 4DS Object Properties panel, with the joint "
+                     "selected in Pose Mode, or paint the joint's weights.")
+    if boxless:
+        fail((f"Joint '{boxless[0]}' of '{armature.name}' has"
+              if len(boxless) == 1 else
+              f"{len(boxless)} joints of '{armature.name}' have")
+             + " no influence box"
+             + (f" ({_quoted(boxless, 6)})" if len(boxless) > 1 else "")
+             + ", and the file stores one for every joint.",
+             fix=f"Select '{armature.name}' in Object Mode and press Add "
+                 f"Missing Influence Boxes in the 4DS Object Properties "
+                 f"panel. This skeleton bends no mesh, so "
+                 + ("the box moves nothing and its size does"
+                    if len(boxless) == 1 else
+                    "the boxes move nothing and their size does")
+                 + " not matter.")
 
 
 
-def validate_vertex_groups(obj, armature, warn):
-    """Every vertex group carrying weight has to name a joint.
+#: How many renames a fix shows in the popup; the console lists them all.
+_RENAMES_SHOWN = 6
 
-    Vertices bind to joints by vertex-group name. Blender does not rename a
-    vertex group when the joint it matches is renamed, so a rename silently
-    unbinds the geometry: those vertices fall through to the mesh frame instead
-    of following the joint, and nothing says so until you see it in game.
+#: How a group merges into another in Blender, for a fix to say.
+_MERGE_HOW = ("Vertex Weight Mix modifier, the joint's group as A and the "
+              "other as B, Mix Mode Add and Vertex Set All, applied")
+
+
+def validate_vertex_groups(obj, armature, warn, info=None):
+    """Every vertex group carrying weight has to name a joint, or what
+    becomes of its paint is said.
+
+    A joint takes the weights of the vertex group of its own name and of no
+    other. Renaming a joint renames its group with it, but a group renamed by
+    hand, one left behind by a deleted joint or a removed morph group, or
+    paint brought over from a 3ds Max Biped under the Biped's bone names is
+    not written - and what that does depends on what else its vertices hold:
+
+    - weight on a joint as well, adding up to one: nothing, they follow
+      their joints as before;
+    - weight on a joint as well, falling short of one: that is refused by
+      the weight rules, which name the group as the cause;
+    - no joint weight at all: they stay with the mesh frame and do not bend
+      - unless some joint has no paint of its own and an influence box, and
+      then the boxes weight every vertex the paint and the mesh frame's share
+      leave free, so they bend after all, just not as painted.
+
+    *info*, where given, takes the console lines: every rename, where the
+    message has room for a few.
     """
     if armature is None or obj.data is None:
         return
     # Only the joints hanging from the mesh take part in its skin; a joint
     # the mesh itself hangs from, or one beside it, does not.
     space = JointSpace(armature, obj)
-    joints = {bone.name for bone in space.joints() if space.below_mesh(bone)}
+    below = [bone.name for bone in space.joints() if space.below_mesh(bone)]
+    joints = set(below)
     # The mesh's own share is how a vertex says "follow the mesh, not a
-    # joint" - not a mistake.
+    # joint" - not a mistake. A morph region's vertex group says which
+    # vertices a morph moves, not which joint they follow.
     held = share_group(obj, armature)
-    blend = {held[0].name} if held is not None else set()
-    # A morph region's vertex group says which vertices a morph moves, not
-    # which joint they follow.
-    blend |= {group.vertex_group for group in obj.ls3d_morph_groups
-              if group.vertex_group}
-
-    weighted = set()
-    groups = obj.vertex_groups
-    for vertex in obj.data.vertices:
-        for entry in vertex.groups:
-            if entry.weight <= EPSILON or entry.group >= len(groups):
-                continue
-            weighted.add(groups[entry.group].name)
-
-    stray = sorted(weighted - joints - blend)
-    if not stray:
+    share_index = held[0].index if held is not None else None
+    regions = {group.vertex_group for group in obj.ls3d_morph_groups
+               if group.vertex_group}
+    names = {group.index: group.name for group in obj.vertex_groups}
+    unwritten = {index: name for index, name in names.items()
+                 if name not in joints and index != share_index
+                 and name not in regions}
+    if not unwritten:
         return
-    listed = ", ".join(f"'{name}'" for name in stray[:4])
-    if len(stray) > 4:
-        listed += f" and {len(stray) - 4} more"
-    warn(f"'{obj.name}' has weight in {len(stray)} vertex group(s) that match "
-         f"no joint hanging from it: {listed}. Those vertices follow the mesh "
-         f"instead.",
-         fix="Rename the group to match its joint, or the joint to match the "
-             "group - Blender does not keep the two in step for you.")
+
+    shares = shares_of(obj, obj.data, armature)
+    alone = set()           # groups on vertices that hold no joint
+    alongside = set()       # groups on vertices that hold a joint too
+    kept, free = set(), set()   # those vertices, held by the share or not
+    for vertex in obj.data.vertices:
+        on_joint = any(names.get(entry.group) in joints
+                       and entry.weight > EPSILON for entry in vertex.groups)
+        for entry in vertex.groups:
+            name = unwritten.get(entry.group)
+            if name is None or entry.weight <= EPSILON:
+                continue
+            if on_joint:
+                alongside.add(name)
+                continue
+            alone.add(name)
+            (kept if shares.get(vertex.index, 0.0) > EPSILON
+             else free).add(vertex.index)
+    # A group the weight rules already blame for vertices short of one is
+    # said there; here only if it also holds vertices of its own.
+    setting = _WeightSetting(obj, armature)
+    lost = (set(_weight_faults(obj, setting)[1])
+            if setting.share is None or setting.inverted else set())
+    leftover = sorted(alongside - set(alone) - lost)
+    if not alone and not leftover:
+        return
+
+    painted, _taken = influence.painted_joints(obj, obj.data, joints, shares)
+    boxed = [name for name in below if name not in painted
+             and influence.box_of(armature, name) is not None]
+    gone = set(armature.data.bones.keys())
+    biped = sorted(name for name in alone if _BIPED.match(name))
+    if biped and not painted and boxed and set(biped) == set(alone):
+        _warn_biped_painted(obj, armature, biped, joints, shares, warn, info,
+                            held, leftover)
+        return
+
+    stray = sorted(alone) + leftover
+    message = (f"'{obj.name}' has weight in {len(stray)} vertex group(s) that "
+               f"match no joint hanging from it"
+               + (" and that no morph group uses" if not alone else "")
+               + f": {_quoted(stray, 4)}.")
+    fixes = []
+    if alone:
+        count = len(kept) + len(free)
+        one = count == 1
+        those = (("the 1 vertex" if one else f"the {count:,} vertices")
+                 + " with weight only there")
+        if free and boxed:
+            boxes = (f"weighted from the influence boxes of the joints with "
+                     f"no paint of their own ({_quoted(boxed, 3)}) instead")
+            if not kept:
+                fate = f"{those} {'is' if one else 'are'} {boxes}"
+            else:
+                # Split in two, each said with its own count: the ones the
+                # mesh frame keeps a share of stay with it, and only the rest
+                # are left to the boxes.
+                stay = ("1 stays with the mesh frame, which keeps a share "
+                        "of it" if len(kept) == 1 else
+                        f"{len(kept):,} stay with the mesh frame, which keeps "
+                        f"a share of them")
+                rest = ("the other one is" if len(free) == 1
+                        else f"the other {len(free):,} are")
+                fate = f"of {those}, {stay}, and {rest} {boxes}"
+        else:
+            fate = those + (" stays with the mesh frame and does not bend"
+                            if one else
+                            " stay with the mesh frame and do not bend")
+        message += (f" A joint takes only the group of its own name, so that "
+                    f"paint is not written: {fate}.")
+        deleted = [name for name in sorted(alone)
+                   if name in PERSON_JOINTS and name not in gone]
+        if deleted:
+            message += (f" {_quoted(deleted)} "
+                        + ("names a joint" if len(deleted) == 1
+                           else "name joints")
+                        + " this skeleton no longer has.")
+            fixes.append("Put back a joint removed by mistake (Ctrl+Z undoes "
+                         "it), or delete its group if it is gone for good.")
+        renames, merges = [], []
+        groups_now = set(names.values())
+        for name in sorted(alone):
+            if name in deleted:
+                continue
+            joint = (_biped_joint(name, joints) if _BIPED.match(name)
+                     else _closest_joint(name, joints))
+            if joint and joint in groups_now:
+                merges.append(f"'{name}' into '{joint}'")
+            elif joint:
+                renames.append(f"'{name}' to '{joint}'")
+        if renames:
+            fixes.append(_renames_said(renames, info, obj))
+        if merges:
+            fixes.append(f"Merge {_quoted_list(merges, _RENAMES_SHOWN)}, the "
+                         f"group of the joint each belongs on ({_MERGE_HOW}), "
+                         f"then delete the group merged in.")
+        if not renames and not merges and len(deleted) < len(alone):
+            fixes.append("Rename each group to the joint it is for, and its "
+                         "paint is written again.")
+    if leftover:
+        message += (f" {_quoted(leftover, 4)} "
+                    + ("is" if len(leftover) == 1 else "are")
+                    + " not written either, and "
+                    + ("its" if len(leftover) == 1 else "their")
+                    + " vertices follow their joints as before."
+                    if alone else
+                    (" It is" if len(leftover) == 1 else " They are")
+                    + " not written, and "
+                    + ("its" if len(leftover) == 1 else "their")
+                    + " vertices follow their joints as before.")
+        morph_like = all(name.lower().startswith("morph region")
+                         for name in leftover)
+        fixes.append("Delete " + ("it" if len(leftover) == 1 else "them")
+                     + (" if left over from a morph group you removed."
+                        if morph_like else " if left over."))
+    warn(message, fix=" ".join(fixes))
+
+
+def _quoted_list(items, limit):
+    """"a, b and c" from items already quoted, with "and N more" past
+    *limit*."""
+    if len(items) > limit:
+        return ", ".join(items[:limit]) + f" and {len(items) - limit} more"
+    if len(items) < 2:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _renames_said(renames, info, obj):
+    """"Rename 'a' to 'b', ..." - the first few, with every one of them in
+    the console when there are more."""
+    shown = ", ".join(renames[:_RENAMES_SHOWN])
+    said = f"Rename each group to its joint: {shown}"
+    if len(renames) > _RENAMES_SHOWN:
+        more = len(renames) - _RENAMES_SHOWN
+        said += (f" and {more} more, listed in the console" if info
+                 else f" and {more} more")
+    if info is not None and len(renames) > 1:
+        info(f"'{obj.name}': the vertex groups to rename after their joints:")
+        for rename in renames:
+            info(f"    {rename}")
+    return said + "."
+
+
+def _warn_biped_painted(obj, armature, biped, joints, shares, warn, info,
+                        held, leftover):
+    """Paint on a 3ds Max Biped's bone names, and none on the joints'.
+
+    With no joint painted, every joint with a box is weighted from it, so the
+    vertices bend after all - just not as they were painted.
+    """
+    free = len(obj.data.vertices) - len(shares)
+    pairs = [(name, _biped_joint(name, joints)) for name in biped]
+    renames = [f"'{name}' to '{joint}'" for name, joint in pairs if joint]
+    fixes = [_renames_said(renames, info, obj)] if renames else []
+    targets = [joint for _name, joint in pairs if joint]
+    if len(set(targets)) < len(targets):
+        fixes.append(f"Where two groups go to one joint, rename one and merge "
+                     f"the other into it ({_MERGE_HOW}), then delete the one "
+                     f"merged in.")
+    homeless = [name for name, joint in pairs if not joint]
+    if homeless:
+        into = (f"merged into '{held[0].name}', the group the Armature "
+                f"modifier keeps for the body, or deleted"
+                if held is not None and held[1] else "deleted")
+        fixes.append(f"A group with no joint of its own, such as "
+                     f"'{homeless[0]}', is {into}.")
+    if leftover:
+        fixes.append(f"Delete {_quoted(leftover, 3)} if left over.")
+    fixes.append("Then press Fix Weights.")
+    warn(f"'{obj.name}' has its weights painted on {len(biped)} vertex "
+         f"group(s) named like the bones of a 3ds Max Biped "
+         f"({_quoted(biped, 4)}) and on none named after its joints. A joint "
+         f"takes only the group of its own name, so that paint is not "
+         f"written: the {free:,} vertices not kept with the mesh frame are "
+         f"weighted from the joints' influence boxes instead (Make Weights "
+         f"From Boxes shows them in Blender).",
+         fix=" ".join(fixes))
+
+
+#: A bone of a 3ds Max Biped: "Bip01 L Forearm", "Bip01 Spine1".
+_BIPED = re.compile(r"^Bip\d+[ _]", re.IGNORECASE)
+
+#: Which of the game's joints each part of a Biped comes closest to. The
+#: pelvis and the tail have no joint of their own and stay with the mesh.
+_BIPED_PARTS = (
+    ("clavicle", "shoulder"), ("upperarm", "arm"), ("forearm", "elbow"),
+    ("finger", "hand"), ("hand", "hand"), ("thigh", "thigh"),
+    ("calf", "shin"), ("toe", "foot"), ("foot", "foot"),
+    ("spine2", "back3"), ("spine1", "back2"), ("spine", "back1"),
+    ("neck", "back3"), ("head", "neck"),
+)
+
+
+#: A Biped spine link above the second, which the game's skeleton has no
+#: joint for: the top of the back takes it.
+_BIPED_UPPER_SPINE = re.compile(r"^spine([2-9]|\d\d)")
+
+
+def _biped_joint(name, joints):
+    """The joint a Biped bone's weights belong on, or ``None``."""
+    words = name.lower().replace("_", " ").split()
+    side = next((w for w in words[1:] if w in ("l", "r")), None)
+    part = "".join(w for w in words[1:] if w not in ("l", "r"))
+    # A side written against the part, 'LUpperArm': no part's name starts
+    # with either letter, so one in front of a part is a side.
+    if side is None and part[:1] in ("l", "r") and any(
+            part[1:].startswith(key) for key, _joint in _BIPED_PARTS):
+        side, part = part[0], part[1:]
+    if _BIPED_UPPER_SPINE.match(part):
+        part = "spine2"
+    for key, joint in _BIPED_PARTS:
+        if part.startswith(key):
+            wanted = f"{side}_{joint}" if side and joint not in (
+                "back1", "back2", "back3", "neck") else joint
+            return wanted if wanted in joints else None
+    return None
 
 
 def validate_skinned_mesh(obj, wants_shape_keys, type_name, fail):
-    """Structural requirements a Single Mesh / Single Morph has to meet."""
+    """Structural requirements a Single Mesh / Single Morph has to meet.
+
+    True when its weights can be read and checked: it has geometry, an
+    armature, and a binding that says how its vertices are shared (see
+    :func:`binding_problem`). A mesh with no armature at all is refused
+    where the frames are put in order, so it is not said again here.
+    """
     mesh = obj.data
     if mesh is None or not mesh.vertices:
         fail(f"{type_name} '{obj.name}' has no geometry.",
              fix="Give it vertices, or change its visual type.")
-        return
+        return False
 
     shape_keys = mesh.shape_keys
     has_keys = bool(shape_keys and len(shape_keys.key_blocks) > 1)
@@ -1094,15 +2040,20 @@ def validate_skinned_mesh(obj, wants_shape_keys, type_name, fail):
              fix="Remove the shape keys, or change the visual type to Single "
                  "Morph.")
 
-    if find_armature(obj) is None:
-        fail(f"{type_name} '{obj.name}' is not bound to an armature.",
-             fix="Parent it to an armature, or add an Armature modifier.")
-        return
+    armature = find_armature(obj)
+    if armature is None:
+        return False
+    problem = binding_problem(obj, armature)
+    if problem is not None:
+        message, fix = problem
+        fail(message, fix=fix)
+        return False
     # No painted weights is not a fault: a joint with none has its weights made
     # from its influence box.
+    return True
 
 
-def validate_character_name(obj, type_name, warn):
+def validate_character_name(obj, type_name, warn, name_taken=None):
     """A skinned mesh the game's character animations can move.
 
     Those animations move the body - a crouch, a side roll - through the
@@ -1110,27 +2061,72 @@ def validate_character_name(obj, type_name, warn):
     A skinned mesh called anything else keeps still through them while its
     limbs bend. The game's own animals are the exception, with animations of
     their own keyed to their own names, so this warns rather than refuses.
+
+    *name_taken* is ``(its collections, whether it is in this scene)`` for
+    another object of the file that already has the name. Blender gives a
+    name to one object only, so renaming this one would quietly give it
+    another, and the fix has to say which object to rename first.
     """
     if obj.name == C.CHARACTER_MESH_NAME:
         return
+    name = C.CHARACTER_MESH_NAME
+    fix = f"Rename the mesh to '{name}'."
+    if name_taken is not None:
+        collections, in_scene = name_taken
+        where = (f"in the collection '{collections[0]}'" if collections
+                 else "in no collection")
+        where += ", in this scene" if in_scene else ", not in this scene"
+        fix += (f" Another object in this file already has that name "
+                f"('{name}', {where}), and Blender gives a name to one object "
+                f"only, so rename that one first, or export this character "
+                f"from a file of its own.")
     warn(f"{type_name} '{obj.name}' is not called "
-         f"'{C.CHARACTER_MESH_NAME}'. The game's character animations move "
+         f"'{name}'. The game's character animations move "
          f"the body through the frame of that name and only turn the joints, "
          f"so they will not move this mesh: the limbs bend, but the body stays "
          f"where it stood through a crouch or a roll.",
-         fix=f"Rename the mesh to '{C.CHARACTER_MESH_NAME}'. A model played "
-             f"only by animations made for it, keyed to its own name - as the "
-             f"game's birds and dogs are - can keep its name.")
+         fix=fix + " A model played only by animations made for it, keyed to "
+                   "its own name - as the game's birds and dogs are - can "
+                   "keep its name.")
 
 
 # ── Morph groups ──────────────────────────────────────────────────────────────
 def validate_morph_groups(obj, lods, type_name, fail, warn):
-    """Every group needs a basis key that actually exists on the mesh."""
+    """Every target a shape key the mesh has, on every level that morphs.
+
+    A target naming a shape key a level does not have - one renamed in the
+    Shape Keys list drops out of its group that way - would be written as
+    something it is not, so it is refused. So is a level with none of the
+    groups' shape keys ahead of one that has them: the game gives each
+    level's shapes to the mesh level of the same number, and a level left
+    out would hand every later level's shapes to the wrong mesh. Shape keys
+    no group holds are left out of the file, and said so.
+    """
     groups = obj.ls3d_morph_groups
+    keys = obj.data.shape_keys if obj.data is not None else None
+    # The first shape key is the mesh's own shape, which no group needs.
+    spare = [block.name for block in keys.key_blocks][1:] if keys else []
     if not groups:
         warn(f"'{obj.name}' is set to {type_name} but has no morph groups, so "
-             f"its morph block is written with no targets.",
-             fix="Add a morph group in the 4DS panel if it should morph.")
+             f"it is written with no morph targets"
+             + (f" and its {len(spare)} shape key(s) besides the first are "
+                f"left out of the file." if spare else "."),
+             fix="Add a morph group in the 4DS Morph tab if it should morph.")
+        return
+
+    if len(groups) > MAX_MORPH_GROUPS:
+        fail(f"'{obj.name}' has {len(groups)} morph groups, and a morph holds "
+             f"at most {MAX_MORPH_GROUPS}.",
+             fix="Join groups, or remove those not needed.")
+        return
+    crowded = [group for group in groups
+               if len(group.targets) > MAX_MORPH_TARGETS]
+    for group in crowded:
+        fail(f"Morph group '{group.name}' of '{obj.name}' has "
+             f"{len(group.targets)} targets, and a morph holds at most "
+             f"{MAX_MORPH_TARGETS}, the basis included.",
+             fix="Remove targets from the group.")
+    if crowded:
         return
 
     if max((len(g.targets) for g in groups), default=0) == 0:
@@ -1139,28 +2135,177 @@ def validate_morph_groups(obj, lods, type_name, fail, warn):
              fix="Add targets to a morph group, or change the visual type.")
         return
 
-    referenced = False
-    for lod_obj in lods:
-        shape_keys = lod_obj.data.shape_keys
-        if not shape_keys:
-            continue
-        for group in groups:
-            if not group.targets:
-                continue
-            basis = group.targets[0].shape_key_name
-            if shape_keys.key_blocks.get(basis) is None:
-                fail(f"Morph group '{group.name}': basis shape key '{basis}' "
-                     f"is missing from '{lod_obj.name}'.",
-                     fix="Point the group's first target at a shape key that "
-                         "exists.")
-            if any(shape_keys.key_blocks.get(t.shape_key_name)
-                   for t in group.targets):
-                referenced = True
+    named = []
+    for group in groups:
+        for target in group.targets:
+            if target.shape_key_name not in named:
+                named.append(target.shape_key_name)
+    held = set(named)
+    left_out = [name for name in spare if name not in held]
+    if left_out:
+        warn(f"'{obj.name}' has {len(left_out)} shape key(s) that no morph "
+             f"group holds, {_quoted(left_out, 6)}, so they are left out of "
+             f"the file.",
+             fix="Add each one to a morph group in the 4DS Morph tab, or "
+                 "delete it.")
 
-    if not referenced:
+    def morphs(lod_obj):
+        blocks = lod_obj.data.shape_keys
+        return blocks is not None and any(blocks.key_blocks.get(name)
+                                          for name in named if name)
+
+    keyed = [morphs(lod_obj) for lod_obj in lods]
+    if not any(lod_obj.data.shape_keys for lod_obj in lods):
         warn(f"'{obj.name}': none of the shape keys named in its morph groups "
              f"exist on the mesh; no morph data will be written.",
              fix="Point the morph targets at shape keys the mesh actually has.")
+        return
+    if not _morph_levels_in_order(obj, lods, keyed, named, fail):
+        return
+
+    for group in groups:
+        missing = {}
+        for lod_obj, morphing in zip(lods, keyed):
+            if not morphing:
+                continue
+            blocks = lod_obj.data.shape_keys.key_blocks
+            for index, target in enumerate(group.targets):
+                if blocks.get(target.shape_key_name) is None:
+                    missing.setdefault(index, []).append(lod_obj.name)
+        if missing:
+            _refuse_missing_keys(obj, group, missing, fail)
+    _validate_speaking_face(obj, groups, warn)
+
+
+def _morph_levels_in_order(obj, lods, keyed, named, fail):
+    """Refuse a level with none of the groups' shape keys ahead of one with
+    them; True when the levels that morph come first, as they must."""
+    if True not in keyed:
+        return True
+    last = len(keyed) - 1 - keyed[::-1].index(True)
+    gap = next((level for level in range(last) if not keyed[level]), None)
+    if gap is None:
+        return True
+    later = next(level for level in range(gap + 1, len(keyed)) if keyed[level])
+    hole, after = lods[gap], lods[later]
+    keys = _quoted([name for name in named if name], 4)
+    where = (f"is detail level {gap} of the morph '{obj.name}' but has"
+             if gap else "has")
+    after_keys = ("the levels after it" if later + 1 < len(lods)
+                  else "it")
+    fail(f"'{hole.name}' {where} none of the shape keys its morph groups use "
+         f"({keys}), while '{after.name}' after it has them. The game gives "
+         f"each level's shapes to the mesh level of the same number, so the "
+         f"shapes made for '{after.name}' would be written onto the vertices "
+         f"of '{hole.name}', which they do not fit.",
+         fix=f"Give '{hole.name}' the shape keys {keys} under the same names, "
+             f"or remove the shape keys from '{after.name}' and {after_keys}"
+             f", so that only the first levels change shape."
+             if after_keys != "it" else
+             f"Give '{hole.name}' the shape keys {keys} under the same names, "
+             f"or remove the shape keys from '{after.name}', so that only the "
+             f"first levels change shape.")
+    return False
+
+
+#: Ordinal words for the first few targets of a group.
+_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth",
+             "seventh", "eighth", "ninth", "tenth")
+
+
+def _ordinal(index):
+    if index < len(_ORDINALS):
+        return _ORDINALS[index]
+    number = index + 1
+    tail = {1: "st", 2: "nd", 3: "rd"}.get(
+        number % 10 if number % 100 not in (11, 12, 13) else 0, "th")
+    return f"{number}{tail}"
+
+
+def _refuse_missing_keys(obj, group, missing, fail):
+    """One refusal for a morph group's targets naming shape keys a level it
+    morphs on does not have."""
+    target_names = [group.targets[index].shape_key_name for index in missing]
+    levels = sorted({name for names in missing.values() for name in names},
+                    key=lambda name: (name != obj.name, name))
+    where = _quoted(levels)
+    renamed = ("A shape key renamed in the Shape Keys list drops out of its "
+               "morph group this way.")
+    if len(missing) == 1:
+        index = next(iter(missing))
+        name = target_names[0]
+        which = ("its basis, the first of its targets," if index == 0 else
+                 f"its {_ordinal(index)} target (the basis is the first)")
+        named = (f"names the shape key '{name}', which {where} "
+                 f"{'does' if len(levels) == 1 else 'do'} not have"
+                 if name else "names no shape key")
+        result = ("so none of its targets could be written as it moves"
+                  if index == 0 else
+                  "so that target would never change the shape")
+        fail(f"Morph group '{group.name}' of '{obj.name}': {which} {named}, "
+             f"{result}." + (f" {renamed}" if name else ""),
+             fix=f"In the 4DS Morph tab, point that target at one of the "
+                 f"shape keys of {where} again, or remove the target from the "
+                 f"group.")
+        return
+    fail(f"Morph group '{group.name}' of '{obj.name}': {len(missing)} of its "
+         f"targets name shape keys {where} "
+         f"{'does' if len(levels) == 1 else 'do'} not have "
+         f"({_quoted([name or '(none)' for name in target_names], 4)}), so "
+         f"they would never change the shape. {renamed}",
+         fix=f"In the 4DS Morph tab, point those targets at shape keys of "
+             f"{where} again, or remove them from the group.")
+
+
+#: What a talking character's face moves through: three morph groups, each
+#: a basis and four mouth shapes.
+SPEECH_GROUPS = 3
+SPEECH_TARGETS = 5
+
+
+def _validate_speaking_face(obj, groups, warn):
+    """A body the game can make talk.
+
+    When a person talks, the game moves the face of the Single Morph called
+    'base' through three morph groups, setting each one's basis and four
+    targets. A part it does not find simply never moves - nothing breaks,
+    but the face is silent where the game's own characters speak, and all
+    135 of them have exactly that layout.
+    """
+    if (obj.name != C.CHARACTER_MESH_NAME
+            or _visual_type(obj) != C.VISUAL_SINGLEMORPH or not groups):
+        return
+    said = []
+    if len(groups) < SPEECH_GROUPS:
+        said.append(f"'{obj.name}' has {len(groups)} morph group(s), and when "
+                    f"a character talks the game moves its face through "
+                    f"{SPEECH_GROUPS}, so the part of the face the missing "
+                    f"ones would move stays still in speech.")
+    elif len(groups) > SPEECH_GROUPS:
+        said.append(f"'{obj.name}' has {len(groups)} morph groups, and when a "
+                    f"character talks the game moves its face through the "
+                    f"first {SPEECH_GROUPS} only, so the others stay still in "
+                    f"speech.")
+    for group in list(groups)[:SPEECH_GROUPS]:
+        count = len(group.targets)
+        if count < SPEECH_TARGETS:
+            shapes = max(count - 1, 0)
+            said.append(f"'{group.name}' holds "
+                        + (f"its basis and {shapes} target(s)" if count
+                           else "no targets")
+                        + f" where speech uses {SPEECH_TARGETS - 1}, so "
+                        + f"{SPEECH_TARGETS - 1 - shapes} of the mouth shapes "
+                        + "do nothing when the character talks.")
+        elif count > SPEECH_TARGETS:
+            said.append(f"'{group.name}' holds {count - 1} targets besides "
+                        f"its basis, and speech uses the first "
+                        f"{SPEECH_TARGETS - 1} only.")
+    if said:
+        warn(" ".join(said),
+             fix=f"Give '{obj.name}' {SPEECH_GROUPS} morph groups, each a "
+                 f"basis and {SPEECH_TARGETS - 1} targets, as every character "
+                 f"the game ships has them, or none for a face that does not "
+                 f"talk.")
 
 
 

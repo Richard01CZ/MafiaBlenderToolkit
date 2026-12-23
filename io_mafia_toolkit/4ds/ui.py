@@ -14,10 +14,9 @@ from ..ui import _show_raw_flags, _show_reserved_flags
 from . import ops_lensflare
 from .validation import mirror_facing, text_length
 from .joint_space import mesh_frame_channels, skinned_mesh_of
-from . import influence
-from .viewport import (carries_frame, dummy_box_is_drawable,
-                       has_mirror_box, instance_plan,
-                       is_portal, mesh_sharers)
+from . import gizmo_dummy, influence
+from .viewport import (carries_frame, has_mirror_box, instance_plan,
+                       is_portal, mesh_sharers, own_look)
 
 #: Which setting blocks each visual type exposes, in display order.
 VISUAL_BLOCKS = {
@@ -178,6 +177,16 @@ def _light_requirement(column, text, kinds, applies, icon="DOT"):
     pair.active = applies
     pair.label(text=text, icon=icon)
     pair.label(text=kinds, icon="BLANK1")
+
+
+def _draw_dummy_handles(layout):
+    """What dragging a dummy's handle does, where the dummy's box is edited."""
+    column = layout.column(align=True)
+    column.label(text="Handles")
+    column.row(align=True).prop(bpy.context.scene, C.DUMMY_DRAG_PROP,
+                                expand=True)
+    say(layout, "They snap the way the header's snap menu is set; Ctrl turns "
+                "snapping on or off while dragging.", icon="INFO")
 
 
 class The4DSObjectPanel(bpy.types.Panel):
@@ -495,9 +504,23 @@ class The4DSObjectPanel(bpy.types.Panel):
         # or not a visual at all - or one with LOD levels of its own, which an
         # instance cannot carry.
         box.label(text="Instancing: WRITTEN IN FULL", icon="INFO")
-        say(box, f"Mesh shared with {len(sharers) - 1} other object(s), but "
-                 f"exported with its own copy of it: its type is never "
-                 f"instanced, or it has LOD levels of its own.")
+        look = own_look(obj)
+        if look is not None:
+            # An instance looks exactly like its source, so one that looks
+            # different is written as it looks.
+            other = next(o for o in sharers if o is not obj)
+            say(box, f"Mesh shared with {len(sharers) - 1} other object(s), "
+                     f"but exported with its own copy of it: {look} make it "
+                     f"look unlike '{other.name}', and an instance would look "
+                     f"just like it.")
+        elif not obj.data.vertices:
+            say(box, f"Mesh shared with {len(sharers) - 1} other object(s), "
+                     f"but it is empty, so each of them is exported as a "
+                     f"frame with no mesh.")
+        else:
+            say(box, f"Mesh shared with {len(sharers) - 1} other object(s), "
+                     f"but exported with its own copy of it: its type is "
+                     f"never instanced, or it has LOD levels of its own.")
 
     def _draw_billboard(self, layout, obj):
         box = layout.box()
@@ -811,10 +834,18 @@ class The4DSObjectPanel(bpy.types.Panel):
         box.prop(obj, "ls3d_lod_distance_m", text="Switch Distance")
         if _show_raw_flags():
             box.prop(obj, "ls3d_lod_dist", text="Raw Value (squared)")
-        chain = [c for c in bpy.context.scene.objects
-                 if c.name.lower().startswith(f"{obj.name.lower()}_lod")]
+        # Counted the way the export finds them: by the exact name, lower
+        # case, from _lod1 up without a gap. Anything else named like a level
+        # goes out as a mesh of its own, so it is not counted here either.
+        objects = bpy.context.scene.objects
+        chain = 0
+        while chain + 1 < C.MAX_LOD_LEVELS:
+            level = objects.get(f"{obj.name}_lod{chain + 1}")
+            if level is None or level.type != "MESH":
+                break
+            chain += 1
         if chain:
-            box.label(text=f"{len(chain)} additional LOD mesh(es) found",
+            box.label(text=f"{chain} additional LOD mesh(es) found",
                       icon="INFO")
 
     def _draw_sector(self, layout, obj):
@@ -870,17 +901,15 @@ class The4DSObjectPanel(bpy.types.Panel):
         column.label(text="Max")
         column.prop(obj, "bbox_max", text="")
         column.separator()
-        size = tuple(obj.bbox_max[axis] - obj.bbox_min[axis] for axis in range(3))
-        box.label(text="Size  X %.3f   Y %.3f   Z %.3f" % size)
-        if dummy_box_is_drawable(obj):
-            say(box, "Outlined in the viewport, where its faces can be "
-                     "dragged. The empty's own cube happens to stand where "
-                     "this box stands, so the two are drawn over each other.",
-                icon="INFO")
-        else:
-            say(box, "Outlined in the viewport, where its faces can be "
-                     "dragged - the empty's own cube cannot show a box this "
-                     "shape.", icon="INFO")
+        box.label(text="Size  X %.3f   Y %.3f   Z %.3f"
+                       % gizmo_dummy.box_size(obj))
+        say(box, "As it stands in the scene, scale included.", icon="BLANK1")
+        if not gizmo_dummy.is_centered(obj):
+            say(box, "The box stands off to one side of the dummy. That is "
+                     "allowed, but the game takes the dummy for the middle of "
+                     "its box in several places.", icon="INFO")
+            box.operator("ls3d.center_dummy_box", icon="PIVOT_BOUNDBOX")
+        _draw_dummy_handles(box)
 
     def _draw_occluder(self, layout, obj):
         box = layout.box()
@@ -892,7 +921,7 @@ class The4DSObjectPanel(bpy.types.Panel):
         box.prop(obj, "ls3d_user_props", text="User Props", icon="TEXT")
         encoded = text_length(obj.ls3d_user_props)
         if encoded > C.MAX_STRING_BYTES:
-            box.label(text=f"{encoded} bytes - the format holds "
+            box.label(text=f"{encoded} letters - the format holds "
                            f"{C.MAX_STRING_BYTES}", icon="ERROR")
             box.label(text="Export refuses it rather than cutting it")
 
@@ -1273,7 +1302,7 @@ def _draw_material_diffuse(layout, mat):
 _ALPHA_TEXTURE_VETOES = (
     ("ls3d_flag_alpha_additive", "Alpha Additive"),
     ("ls3d_flag_alpha_colorkey", "Color Key"),
-    ("ls3d_flag_alpha_in_tex", "Truecolor Texture"),
+    ("ls3d_flag_alpha_in_tex", "Alpha in Texture"),
 )
 
 
@@ -1500,6 +1529,7 @@ class The4DSModelPanel(bpy.types.Panel):
         if outlined:
             marked = layout.box()
             marked.label(text="Dummy Boxes", icon="CUBE")
+            _draw_dummy_handles(marked)
             marked_row = marked.row(align=True)
             marked_row.prop(scene, C.DUMMY_BOXES_IN_FRONT_PROP, toggle=True,
                             icon="XRAY")

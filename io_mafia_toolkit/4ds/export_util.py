@@ -34,7 +34,18 @@ _IDENTITY_TRANSFORM = (Vector((0.0, 0.0, 0.0)),
 
 
 class ExportError(Exception):
-    """Raised when the scene cannot be exported. Nothing has been written."""
+    """Raised when the scene cannot be exported. Nothing has been written.
+
+    Most are raised once every problem has been reported on its own, and only
+    count them. One raised on the spot, before anything was reported, is the
+    whole of the error: *reported* False says so, and *fix* rides along for
+    the operator to report it with.
+    """
+
+    def __init__(self, message, fix=None, reported=True):
+        super().__init__(message)
+        self.fix = fix
+        self.reported = reported
 
 
 def texture_filename(image):
@@ -60,15 +71,30 @@ class evaluated_mesh:
     bakes that pose into the exported base mesh while the morph block still
     stores undeformed basis positions, so the model visibly pops in game the
     moment a morph engages. Armatures are switched to rest for the same reason.
+
+    *unconstrained* is an armature whose bone constraints are held off while
+    the mesh is read. The joints of a posed skeleton are written from what the
+    pose holds, without what a constraint adds - the Track To a target frame
+    hangs on a neck is the game's to drive - so the mesh they bend is read
+    without it too. Read with it, a turned neck went out in the vertices and
+    not in the joint, and the head sat crooked on its own neck.
+
+    A shape key pinned for editing is let go for the read as well. While the
+    pin is on, Blender shows the active key at full strength whatever its
+    slider says, so with the sliders at zero the mesh still came out in that
+    key's shape rather than its basis.
     """
 
-    def __init__(self, obj, armature=None):
+    def __init__(self, obj, armature=None, unconstrained=None):
         self.obj = obj
         self.armature = armature
+        self.unconstrained = unconstrained
         self.evaluated = None
         self.mesh = None
         self._saved_pose = None
         self._saved_values = []
+        self._held = []
+        self._pinned = False
 
     def __enter__(self):
         obj = self.obj
@@ -80,10 +106,21 @@ class evaluated_mesh:
             for block in keys.key_blocks:
                 self._saved_values.append((block, block.value))
                 block.value = 0.0
+            if obj.show_only_shape_key:
+                self._pinned = True
+                obj.show_only_shape_key = False
 
         if self.armature is not None:
             self._saved_pose = self.armature.data.pose_position
             self.armature.data.pose_position = "REST"
+
+        pose = getattr(self.unconstrained, "pose", None)
+        if pose is not None:
+            for pose_bone in pose.bones:
+                for constraint in pose_bone.constraints:
+                    if not constraint.mute:
+                        self._held.append(constraint)
+                        constraint.mute = True
 
         depsgraph = bpy.context.evaluated_depsgraph_get()
         self.evaluated = obj.evaluated_get(depsgraph)
@@ -98,6 +135,10 @@ class evaluated_mesh:
             self.armature.data.pose_position = self._saved_pose
         for block, value in self._saved_values:
             block.value = value
+        if self._pinned:
+            self.obj.show_only_shape_key = True
+        for constraint in self._held:
+            constraint.mute = False
         return False
 
 
@@ -144,6 +185,12 @@ class in_frame:
     With no offset the mesh itself comes back, untouched, so its numbers go
     out to the bit. With one, a copy is moved - vertices and normals together
     - and thrown away afterwards.
+
+    An offset that mirrors - a level sized by a negative number against its
+    base - turns the moved faces inside out, since their corners keep their
+    order while their places swap sides. Blender draws a mirrored object the
+    right way out all the same, so the copy's faces are turned back, and the
+    game draws it the way the viewport shows it.
     """
 
     def __init__(self, mesh, offset):
@@ -156,6 +203,8 @@ class in_frame:
             return self.mesh
         self.copy = self.mesh.copy()
         self.copy.transform(self.offset)
+        if self.offset.to_3x3().determinant() < 0.0:
+            self.copy.flip_normals()
         self.copy.update()
         return self.copy
 
@@ -196,11 +245,56 @@ def _prop(obj, name, convert):
     try:
         return convert(getattr(obj, name))
     except (AttributeError, TypeError, ValueError) as exc:
-        raise ExportError(
-            f"'{getattr(obj, 'name', obj)}' has no usable {name} "
-            f"({exc}). Nothing was written - the export does not guess at a "
-            f"value the object does not carry."
-        ) from exc
+        # Raised before anything was reported, so it carries its own words
+        # and fix, and the operator reports it as the error it is.
+        message, fix = _unreadable(obj, name)
+        raise ExportError(message, fix=fix, reported=False) from exc
+
+
+#: What an empty of each shape always is: the shapes whose frame type list
+#: holds one entry. Only a Plain Axes empty offers several, so a stored choice
+#: one of these shapes cannot read was picked while it was drawn as one.
+_EMPTY_SHAPE_TYPES = {"CUBE": "a Dummy", "SPHERE": "a lens flare",
+                      "ARROWS": "a projector", C.LIGHT_EMPTY_DISPLAY: "a light"}
+
+
+def _setting_label(obj, name, value=None):
+    """What the panel calls the setting *name*, or one of its choices."""
+    try:
+        prop = obj.bl_rna.properties[name]
+        if value is None:
+            return prop.name or name
+        return prop.enum_items[value].name
+    except (AttributeError, KeyError, TypeError):
+        return name if value is None else str(value).replace("_", " ").title()
+
+
+def _unreadable(obj, name):
+    """``(message, fix)`` for a setting the export cannot read.
+
+    The one way it happens in practice is a frame type the empty's shape no
+    longer offers - the list of frame types follows the shape, so a choice
+    made on a Plain Axes empty points past the end of a Cube's - and that is
+    said for what it is.
+    """
+    who = getattr(obj, "name", str(obj))
+    if name == "ls3d_frame_type" and getattr(obj, "type", None) == "EMPTY":
+        shape = getattr(obj, "empty_display_type", "")
+        shown = _setting_label(obj, "empty_display_type", shape)
+        drawn = shown if shown.endswith("s") else f"a {shown}"
+        always = _EMPTY_SHAPE_TYPES.get(shape)
+        return (f"'{who}' has a frame type its shape no longer offers: it was "
+                f"set while '{who}' was drawn as Plain Axes"
+                + (f", and an empty drawn as {drawn} is always {always}."
+                   if always else "."),
+                "Pick its frame type again in the 4DS Object Properties "
+                "panel, or set Display As back to Plain Axes.")
+    label = _setting_label(obj, name)
+    article = "an" if label[:1].lower() in "aeiou" else "a"
+    return (f"'{who}' has {article} {label} setting that cannot be read, so "
+            f"nothing was written: the export does not guess at a value the "
+            f"object does not carry.",
+            f"Set its {label} again in the 4DS Object Properties panel.")
 
 
 def _int_prop(obj, name):

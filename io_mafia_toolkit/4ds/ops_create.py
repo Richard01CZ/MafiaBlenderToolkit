@@ -1029,7 +1029,7 @@ def _at_rest_pose(pose_bone):
 
 
 class LS3D_OT_FixWeights(bpy.types.Operator):
-    """Put the selected meshes' weights under the three rules the game plays them by: at most two influences on a vertex, those two a joint and its own parent, and the two totalling one. Done in that order, because each step changes what the next has to work with. The joints keep what is painted on them and the mesh frame's share becomes whatever they leave; only where the joints alone come to more than one are they brought down"""
+    """Put the selected meshes' weights under the three rules the game plays them by: at most two influences on a vertex, those two a joint and its own parent, and the two totaling one. Done in that order, because each step changes what the next has to work with: a vertex is cut to its two strongest influences, a pair that is not a joint and its own parent goes to the stronger of the two, and the totals are settled last. The joints keep what is painted on them and the mesh frame's share becomes whatever they leave; only where the joints alone come to more than one are they brought down. Blender's own Normalize All cannot do the last of these, because the share is not a joint and it does not count it. Refuses while the Armature modifier does not say how the mesh is shared, or while weight sits in a vertex group that names no joint"""
 
     bl_idname = "ls3d.fix_weights"
     bl_label = "Fix Weights"
@@ -1047,22 +1047,28 @@ class LS3D_OT_FixWeights(bpy.types.Operator):
         return True
 
     def execute(self, context):
-        from .validation import repair_skin_weights
+        from .validation import repair_skin_weights, weights_refusal
         done = {"influences": 0, "pairs": 0, "totals": 0}
         touched = 0
-        stopped = []
-        for obj, armature in _weights_to_fix(context):
+        meshes = _weights_to_fix(context)
+        # Every mesh is asked before any is changed: a refusal cancels the
+        # operator, and Blender keeps no undo step for a cancelled one, so a
+        # mesh put right before another refused could not be taken back.
+        stopped = [why_not for why_not in (weights_refusal(obj, armature)
+                                           for obj, armature in meshes)
+                   if why_not]
+        if stopped:
+            self.report({"ERROR"}, " ".join(stopped))
+            return {"CANCELLED"}
+        for obj, armature in meshes:
             counts, why_not = repair_skin_weights(obj, armature)
             if why_not:
-                stopped.append(why_not)
-                continue
+                self.report({"ERROR"}, why_not)
+                return {"CANCELLED"}
             if any(counts.values()):
                 touched += 1
             for step, count in counts.items():
                 done[step] += count
-        if stopped:
-            self.report({"ERROR"}, " ".join(stopped))
-            return {"CANCELLED"}
         if not any(done.values()):
             self.report({"INFO"},
                         "Nothing to put right: every vertex is already under "
@@ -1413,8 +1419,18 @@ class LS3D_OT_DefaultMeshOrigin(bpy.types.Operator):
             # move made to the armature as an object goes into where it
             # stands, the way Blender adds the two, so nothing shifts.
             if not own_channels_at_rest(armature):
+                # Said, because the Delta Transform changes while nothing
+                # moves on screen - a move made by mistake is kept for good.
+                from .validation import moved_as_object
+                done = moved_as_object(armature)
                 rest_in_delta(armature)
                 context.view_layer.update()
+                self.report({"INFO"},
+                            f"'{armature.name}' already stood at its own "
+                            f"hips. It had been {done} as an object, and that "
+                            f"went into its Delta Transform, so nothing moved "
+                            f"on screen.")
+                return {"FINISHED"}
             self.report({"INFO"}, f"'{armature.name}' already stands at the "
                                   f"default mesh origin; it is left where it "
                                   f"is.")

@@ -69,10 +69,11 @@ def _import_track(track, target, report):
     holder = anim_io.channelbag(target.holder, create=True)
     group = track.name
 
-    # A movement curve holds one key per frame, and so does the game in
-    # practice, so the doubled ones are collapsed here rather than left to
-    # Blender to resolve however it happens to. Cues are left alone: a few of
-    # the game's animations do put two on one frame, and they get a slot each.
+    # A movement curve holds one key per frame, so the doubled ones are
+    # collapsed here rather than left to Blender to resolve however it happens
+    # to. The later of a pair is the one the game plays from that frame on.
+    # Cues are left alone: a few of the game's animations do put two on one
+    # frame, and they get a slot each.
     dropped = 0
     for channel in ("rotations", "positions", "scales"):
         kept, lost = anim_io.without_duplicate_frames(getattr(track, channel))
@@ -81,8 +82,12 @@ def _import_track(track, target, report):
     if dropped:
         report.warn(
             f"Track '{track.name}' had {dropped} key(s) sharing a frame with "
-            f"another; the later of each pair was kept, which is the one the "
-            f"game plays.")
+            f"another, and Blender holds one key per frame, so the later of "
+            f"each pair was kept. The game plays that one from its frame on; "
+            f"in the frame before, it moves toward the earlier one instead.",
+            fix="Nothing needs doing: exported again, the track plays the "
+                "same from each of those frames on, and only the frame "
+                "before each moves a little differently.")
 
     rotations = {frame: anim_io.to_blender_quaternion(value)
                  for frame, value in track.rotations}
@@ -230,12 +235,15 @@ def load_animation(filepath, context, result, new_action=True,
     try:
         animation = read_animation_file(filepath)
     except AnimationError as problem:
-        result.error(str(problem),
-                     fix="Only version 20 animations are supported - the "
-                         "ones in the game's anims folder.")
+        # The reader knows the cause - cut short, another format, another
+        # version - and words the fix for that cause.
+        result.error(str(problem), fix=problem.fix)
         return None
     except OSError as problem:
-        result.error(f"Could not read the file: {problem}")
+        result.error(f"Could not read '{filename}': "
+                     f"{problem.strerror or problem}.",
+                     fix="Check that the file is there and that it can be "
+                         "opened.")
         return None
 
     result.info(f"{len(animation.tracks)} track(s), "
@@ -476,6 +484,8 @@ def _tracks_from_scene(scene, report, objects=None, fix_long_turns=False):
                                       fix_long_turns)
                 if track is not None:
                     tracks.append(track)
+                    _warn_between_frames(report, track.name, holder, obj,
+                                         cues=True)
             elif _object_track(obj, holder, obj.name, None,
                                fix_long_turns) is not None:
                 report.warn(
@@ -488,6 +498,9 @@ def _tracks_from_scene(scene, report, objects=None, fix_long_turns=False):
                                     fix_long_turns)
                 if track is not None:
                     tracks.append(track)
+                    _warn_between_frames(
+                        report, track.name, holder, pose_bone,
+                        prefix=f'pose.bones["{pose_bone.name}"].')
         else:
             # Measured from where the object rests, which it keeps in its
             # Delta Transform beneath the channels the animation keys.
@@ -496,23 +509,71 @@ def _tracks_from_scene(scene, report, objects=None, fix_long_turns=False):
                                   fix_long_turns)
             if track is not None:
                 tracks.append(track)
+                _warn_between_frames(report, track.name, holder, obj,
+                                     cues=True)
     return tracks
+
+
+def _spelled(items, limit=4):
+    """``'a', 'a and b'``, ``'a, b and c'``, the rest counted past *limit*."""
+    items = list(items)
+    if len(items) > limit:
+        shown = items[:limit]
+        return f"{', '.join(shown)} and {len(items) - limit} more"
+    if len(items) == 1:
+        return items[0]
+    return f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _warn_between_frames(report, name, holder, owner, prefix="", cues=False):
+    """Say so when a track has keys between whole frames.
+
+    The file numbers keys by whole frame, so a key at 10.5 goes out at a
+    whole frame with what the curve holds there, and two keys at 10.2 and
+    10.4 go out as one. Blender plays keys between frames happily, so what
+    the game plays is not what was keyed - said, rather than done quietly.
+    """
+    kinds, frames, landed, merged = anim_io.keys_between_frames(
+        holder, owner, prefix, cues)
+    if not frames:
+        return
+    many = len(frames) > 1
+    kind = " and ".join(kinds)
+    noun = ("cue" if kinds == ["event"] else "key") + ("s" if many else "")
+    what = f"{kind} {noun}" if many else (
+        f"{'an' if kind[0] in 'aeiou' else 'a'} {kind} {noun}")
+    at = _spelled(f"{frame:g}" for frame in frames)
+    to = _spelled(str(frame) for frame in landed)
+    report.warn(
+        f"Track '{name}' has {what} at frame{'s' if many else ''} {at}. The "
+        f"file keeps keys on whole frames only, so "
+        f"{'they are' if many else 'it is'} written at "
+        f"frame{'s' if len(landed) > 1 else ''} {to}, with what Blender shows "
+        f"there"
+        + ("; keys that land on the same frame become one key there."
+           if merged else "."),
+        fix="Snap the keys to whole frames: in the Graph Editor, select them "
+            "and use Key > Snap > Selection to Nearest Frame"
+            + (", keeping one key per frame." if merged else "."))
 
 
 def _notes_of(holder):
     return anim_io.note_cues(holder)
 
 
-def scene_has_animation(scene):
+def scene_has_animation(scene, objects=None):
     """Whether the scene holds anything a .5ds would carry.
 
     Counts curves rather than sampling them, so it is cheap enough to run from
     a menu poll - and then looks for named cues, which are a list on a frame
-    rather than keys on a curve and would otherwise be missed.
+    rather than keys on a curve and would otherwise be missed. *objects*
+    narrows it to a chosen set - an export's Selected Objects Only.
     """
-    if anim_io.scene_animation_summary(scene, frames=False)["tracks"]:
+    if anim_io.scene_animation_summary(scene, frames=False,
+                                       objects=objects)["tracks"]:
         return True
-    return any(named_events(obj) for obj in scene.objects)
+    return any(named_events(obj)
+               for obj in (scene.objects if objects is None else objects))
 
 
 def named_events(obj):
@@ -727,13 +788,6 @@ class Export5DS(bpy.types.Operator, ExportHelper):
                 note.label(text="Nothing in the scene carries movement.",
                            icon="BLANK1")
 
-    def _write_motion(self, context, result):
-        """Write the .tck beside the animation, if there is one to write."""
-        if self.write_motion:
-            write_motion_beside(context, self.filepath, result,
-                                objects=self.chosen(context),
-                                selection_only=self.selection_only)
-
     def execute(self, context):
         filename = os.path.basename(self.filepath)
         result = report_module.Report().begin(f"Exporting {filename}", "5DS")
@@ -746,8 +800,17 @@ class Export5DS(bpy.types.Operator, ExportHelper):
                         f"{len(context.scene.objects)} in the scene")
         animation = build_animation(context, result, self.use_scene_range,
                                     chosen, self.fix_long_turns)
+        # The travel is built and checked before either file is written, so
+        # a refused travel leaves no animation behind without it.
+        travel = None
+        if animation is not None and self.write_motion:
+            travel, refused = build_motion_beside(
+                context, result, objects=chosen,
+                selection_only=self.selection_only)
+            if refused:
+                animation = None
         if animation is None:
-            result.finish(f"Export FAILED: {filename}")
+            result.finish(f"Export FAILED: {filename} (nothing was written)")
             result.show()
             return {"CANCELLED"}
         for index, track in enumerate(animation.tracks, start=1):
@@ -756,10 +819,7 @@ class Export5DS(bpy.types.Operator, ExportHelper):
 
         result.stage("Writing")
         result.span(70, 100)
-        try:
-            size = write_animation_file(animation, self.filepath)
-        except OSError as problem:
-            result.error(f"Could not write the file: {problem}")
+        if not write_built_animation(animation, self.filepath, result):
             result.finish(f"Export FAILED: {filename}")
             result.show()
             return {"CANCELLED"}
@@ -767,8 +827,10 @@ class Export5DS(bpy.types.Operator, ExportHelper):
         tracks = animation.tracks
         keys = sum(len(t.rotations) + len(t.positions) + len(t.scales)
                    + len(t.notes) for t in tracks)
-        result.info(f"Wrote {size} bytes: {len(tracks)} track(s), {keys} key(s)")
-        self._write_motion(context, result)
+        result.info(f"Wrote {os.path.getsize(self.filepath)} bytes: "
+                    f"{len(tracks)} track(s), {keys} key(s)")
+        if travel is not None:
+            write_track_beside(travel, self.filepath, result)
         status = "with warnings" if result.warning_count else "OK"
         result.finish(f"Export {status}: {filename}")
         result.show()
@@ -785,11 +847,18 @@ def build_animation(context, result, use_scene_range=True,
     tracks = _tracks_from_scene(context.scene, result, objects,
                                 fix_long_turns)
     if not tracks:
-        result.error("Nothing in the scene is animated."
-                     if objects is None else
-                     "Nothing among the selected objects is animated.",
-                     fix="Key a joint or an object first - an animation "
-                         "with no tracks would do nothing.")
+        if objects is not None and scene_has_animation(context.scene):
+            # The animation is elsewhere in the scene: the selection is what
+            # left it out.
+            result.error("Nothing among the selected objects is animated.",
+                         fix="Select the animated objects as well, or turn "
+                             "off Selected Objects Only.")
+        else:
+            result.error("Nothing in the scene is animated."
+                         if objects is None else
+                         "Nothing among the selected objects is animated.",
+                         fix="Key a joint or an object first - an animation "
+                             "with no tracks would do nothing.")
         return None
 
     last_key = max(
@@ -798,18 +867,11 @@ def build_animation(context, result, use_scene_range=True,
          for frame, _ in (track.rotations + track.positions
                           + track.scales + track.notes)),
         default=0)
+    # Keys past the end and an end the file cannot hold are both the codec's
+    # to say, once per track and in one wording, so Check Animation and the
+    # two exports can never tell them apart.
     end_frame = (int(context.scene.frame_end) if use_scene_range
                  else int(last_key))
-    if end_frame < last_key:
-        result.warn(
-            f"Keys run to frame {last_key} but the animation is "
-            f"{end_frame} frame(s) long, so the tail is never played.",
-            fix="Move the scene's end frame past the last key, or turn "
-                "off Use Scene Frame Range.")
-    if end_frame < 0 or end_frame > MAX_U16:
-        result.error(f"An animation cannot be {end_frame} frames long; "
-                     f"the format holds up to {MAX_U16}.")
-        return None
 
     # The one thing that cannot be written down: a scene on another clock says
     # something different here than it would in game, and there is no rate in
@@ -837,6 +899,33 @@ def build_animation(context, result, use_scene_range=True,
     return None if refused else animation
 
 
+def write_built_animation(animation, filepath, result):
+    """Write an animation :func:`build_animation` passed. True when written.
+
+    Every value was checked on the way in, so a refusal here is either the
+    disk's or something a check missed - and that is said as such rather than
+    left to end the export in a traceback.
+    """
+    import struct
+    name = os.path.basename(filepath)
+    try:
+        write_animation_file(animation, filepath)
+    except OSError as problem:
+        result.error(f"Could not write '{name}': "
+                     f"{problem.strerror or problem}.",
+                     fix="Check that the folder can be written to and that "
+                         "the file is not open in another program, then "
+                         "export again.")
+        return False
+    except struct.error:
+        result.error(f"Something in the animation does not fit a .5ds, so "
+                     f"'{name}' was not written.",
+                     fix="Please report this with the .blend file: the "
+                         "export should have named the track it comes from.")
+        return False
+    return True
+
+
 def write_animation_beside(context, filepath, result, use_scene_range=True,
                            fix_long_turns=False, objects=None):
     """Write the scene's animation to *filepath*. True when it was written.
@@ -849,27 +938,23 @@ def write_animation_beside(context, filepath, result, use_scene_range=True,
                                 fix_long_turns=fix_long_turns)
     if animation is None:
         return False
-    try:
-        write_animation_file(animation, filepath)
-    except OSError as problem:
-        result.error(f"Could not write the animation: {problem}")
-        return False
-    return True
+    return write_built_animation(animation, filepath, result)
 
 
-def write_motion_beside(context, filepath, result, objects=None,
-                        selection_only=False):
-    """Write the .tck holding the travel beside *filepath*.
+def build_motion_beside(context, result, objects=None, selection_only=False):
+    """The travel to write beside an animation, as ``(track, refused)``.
 
-    True when one was written. The travel is a transform above the model
-    rather than a frame of it, so it is a file of its own that the game opens
-    beside the animation - and it is written from the one empty carrying it.
+    Built and checked on its own, before anything is written, so an export
+    asked for the animation and its travel can refuse the lot rather than
+    leave one written beside the other's refusal. *track* is ``None`` when
+    there is no travel to write, and *refused* says whether that is because
+    it was refused.
 
     *objects* narrows it to a chosen set, the way Selected Objects Only does:
     the travel goes out only when the empty carrying it is part of what is
     being exported, and *selection_only* is what says so when it is not.
     """
-    from ..tck.codec import validate_track, write_track_file
+    from ..tck.codec import validate_track
 
     with result.as_format("TCK"):
         holders = motion_ops.motion_holders(context.scene, objects)
@@ -880,30 +965,57 @@ def write_motion_beside(context, filepath, result, objects=None,
                     "written beside the animation.",
                     fix="Select the movement empty as well, or turn off "
                         "Selected Objects Only.")
-            return False
+            return None, False
 
         period = (holders[0].ls3d_motion_period
                   or context.scene.ls3d_motion_period)
         track = motion_ops.build_motion_track(holders[0], context.scene,
                                               period, result)
         if track is None:
-            return False
+            return None, False
         refused = []
         validate_track(track,
                        lambda message, fix=None: (refused.append(message),
                                                   result.error(message, fix)),
                        result.warn)
         if refused:
-            return False
+            return None, True
+        return track, False
+
+
+def write_track_beside(track, filepath, result):
+    """Write a track :func:`build_motion_beside` passed, beside *filepath*."""
+    from ..tck.codec import write_track_file
+
+    with result.as_format("TCK"):
         beside = os.path.splitext(filepath)[0] + ".tck"
         try:
             written = write_track_file(track, beside)
         except OSError as problem:
-            result.warn(f"Could not write the movement: {problem}")
+            result.warn(f"Could not write '{os.path.basename(beside)}': "
+                        f"{problem.strerror or problem}.",
+                        fix="Check that the folder can be written to and "
+                            "that the file is not open in another program, "
+                            "then export again.")
             return False
         result.info(f"Wrote {written} bytes to "
                     f"'{os.path.basename(beside)}'")
         return True
+
+
+def write_motion_beside(context, filepath, result, objects=None,
+                        selection_only=False):
+    """Write the .tck holding the travel beside *filepath*.
+
+    True when one was written. The travel is a transform above the model
+    rather than a frame of it, so it is a file of its own that the game opens
+    beside the animation - and it is written from the one empty carrying it.
+    """
+    track, _refused = build_motion_beside(context, result, objects,
+                                          selection_only)
+    if track is None:
+        return False
+    return write_track_beside(track, filepath, result)
 
 
 def menu_func_import(self, context):
@@ -953,6 +1065,15 @@ class LS3D_OT_CheckAnimation(bpy.types.Operator):
         # With the export's Fix Long Rotation Turns at its default - off - which
         # is what an export from the menu will do, so every long turn is named.
         _warn_about_long_turns(context.scene, result, fix_long_turns=False)
+
+        # The travel goes out with the animation unless asked otherwise, so it
+        # is checked the way the export checks it: the model has to hang under
+        # it, and the track has to be one the game can read.
+        if motion_ops.check_parenting(context.scene, result):
+            refused.append("the model is not under the movement track")
+        _travel, travel_refused = build_motion_beside(context, result)
+        if travel_refused:
+            refused.append("the movement track would not export")
 
         keys = sum(len(t.rotations) + len(t.positions) + len(t.scales)
                    + len(t.notes) + len(t.named_notes) for t in tracks)

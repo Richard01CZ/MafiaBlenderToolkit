@@ -180,6 +180,9 @@ class RiggingMixin:
             set_mesh_frame(armature, location, rotation, scale)
             if holder is not None:
                 self._parent_to_bone(armature, holder)
+            elif self.parent_of.get(mesh_frames[0]):
+                self._warn_body_unhung(armature, first_mesh,
+                                       self.parent_of[mesh_frames[0]])
 
         shape = self._joint_shape()
         for joint in self.joints:
@@ -247,22 +250,123 @@ class RiggingMixin:
                         f"'{bone.name}' by Blender; skinning follows the new "
                         f"name.")
 
+            unheld = []
+            roots = 0
             for frame_id, bone in edit_bones.items():
                 parent = self.parent_of.get(frame_id)
                 if parent in edit_bones:
                     bone.parent = edit_bones[parent]
-                elif (parent is not None and parent not in mesh_frames
-                      and parent != top):
-                    self.report.warn(
-                        f"Joint '{bone.name}' hangs from a "
-                        f"{C.FRAME_TYPE_NAMES.get(self.frame_types.get(parent), 'frame')}"
-                        f", which a Blender armature cannot hold between its "
-                        f"bones. It stays where it is, but as a joint of its "
-                        f"own; an export writes it with no parent.")
+                    continue
+                roots += 1
+                if (parent is not None and parent not in mesh_frames
+                        and parent != top):
+                    unheld.append((bone.name, parent))
         finally:
             bpy.ops.object.mode_set(mode="OBJECT")
             bpy.context.view_layer.objects.active = previous_active
+        if unheld:
+            self._warn_unheld_joints(armature, top, unheld, roots)
         return armature
+
+    def _warn_body_unhung(self, armature, body, parent):
+        """Say so where a skinned body hangs from a frame its armature does
+        not come in hung on.
+
+        The armature holds the body's frame in its Delta Transform, which is
+        the file's own values for it, measured from the frame it hangs from.
+        Hung on nothing, those values are measured from the scene origin
+        instead, so the character stands off that frame by wherever the frame
+        is.
+        """
+        called, holder_name = self._frame_called(parent)
+        message = (f"The body '{body.name}' hangs from {called} in the file, "
+                   f"but its armature '{armature.name}' comes in hung on "
+                   f"nothing, so the character is placed from the scene "
+                   f"origin rather than from {called}, and an export would "
+                   f"write it with no parent.")
+        if holder_name is None:
+            fix = (f"Place '{armature.name}' by hand before exporting: frame "
+                   f"{parent} did not come in as an object to hang it on.")
+        else:
+            fix = (f"Parent '{armature.name}' to '{holder_name}' with Ctrl+P "
+                   f"> Object (Without Inverse) before exporting, so the "
+                   f"character stands on '{holder_name}' again.")
+        self.report.warn(message, fix=fix)
+
+    def _frame_called(self, frame_id):
+        """A frame as a message names it: by its kind and its object's name."""
+        kind = C.FRAME_TYPE_NAMES.get(self.frame_types.get(frame_id), "frame")
+        if self.frame_types.get(frame_id) == C.FRAME_VISUAL:
+            kind = "object"
+        holder = self.objects_by_frame.get(frame_id)
+        if holder is None:
+            return f"frame {frame_id} (a {kind})", None
+        return f"the {kind} '{holder.name}'", holder.name
+
+    def _warn_unheld_joints(self, armature, top, unheld, roots):
+        """Say where joints hanging from something other than a joint end up.
+
+        A Blender armature hangs its bones from each other and nothing else,
+        so such a joint comes in as a bone of its own, placed by its own
+        values from the armature - which is not where the file puts it, and
+        not what an export writes it hanging from. Said once for each frame
+        they hang from, with what puts them back.
+        """
+        by_holder = {}
+        for bone_name, parent in unheld:
+            by_holder.setdefault(parent, []).append(bone_name)
+        body = self.objects_by_frame.get(top) if top is not None else None
+        for parent, bones in by_holder.items():
+            called, holder_name = self._frame_called(parent)
+            quoted = [f"'{name}'" for name in bones]
+            several = len(bones) > 1
+            listed = (f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+                      if several else quoted[0])
+            joints = f"Joints {listed}" if several else f"Joint {listed}"
+            # The words that change with how many joints are named.
+            it, them = ("they", "them") if several else ("it", "it")
+            hang, come, stand = (("hang", "come", "stand") if several
+                                 else ("hangs", "comes", "stands"))
+            where = f"'{holder_name}'" if holder_name else called
+            if body is not None:
+                # One of the skeleton's: its armature stands on the body, and
+                # a root bone there is a joint hanging from the body itself.
+                self.report.warn(
+                    f"{joints} {hang} from {called}, which a Blender armature "
+                    f"cannot hold between its bones. {it.capitalize()} {come} "
+                    f"in hanging straight from '{body.name}', the body "
+                    f"'{armature.name}' stands on, so {it} {stand} off by "
+                    f"wherever {where} sits on '{body.name}', and an export "
+                    f"would write {them} hanging from '{body.name}'.",
+                    fix=f"Before exporting, move {them} in Edit Mode to where "
+                        f"{it} should stand on '{body.name}': a skinned "
+                        f"body's joints hang only from each other or from the "
+                        f"body itself.")
+                continue
+            message = (
+                f"{joints} {hang} from {called}, which a Blender armature "
+                f"cannot hold between its bones. {it.capitalize()} {come} in "
+                f"as {'joints' if several else 'a joint'} of the armature "
+                f"'{armature.name}' at the scene origin, not on {where} where "
+                f"the file has {them}, and an export would write {them} with "
+                f"no parent.")
+            if holder_name is None:
+                fix = (f"Place {them} by hand before exporting: frame {parent} "
+                       f"did not come in as an object to hang "
+                       f"'{armature.name}' on.")
+            elif len(by_holder) == 1 and len(unheld) == roots:
+                # Every joint the armature starts from hangs there, so the
+                # armature can hang there as a whole: its free joints are then
+                # written hanging from that frame.
+                fix = (f"Parent '{armature.name}' to '{holder_name}' with "
+                       f"Ctrl+P > Object (Without Inverse) before exporting, "
+                       f"so {it} {stand} on '{holder_name}' again.")
+            else:
+                fix = (f"In Edit Mode select {listed} and the bones below, "
+                       f"use Armature > Separate Bones, then "
+                       f"parent the new armature to '{holder_name}' with "
+                       f"Ctrl+P > Object (Without Inverse) before exporting.")
+            self.report.warn(message, fix=fix)
 
     def _settle_bones(self):
         """Move each bone to where the joint values it exports put it.

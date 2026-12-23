@@ -59,7 +59,7 @@ class ImportTCK(bpy.types.Operator, ImportHelper):
         track = load_motion_track(self.filepath, context, result, holders,
                                   os.path.splitext(filename)[0],
                                   set_frame_rate=self.set_frame_rate,
-                                  own_range=True)
+                                  own_range=True, required=True)
         if track is None:
             result.finish(f"Import FAILED: {filename}")
             result.show()
@@ -198,7 +198,7 @@ class LS3D_OT_MarkMotionTrack(bpy.types.Operator):
         others = [o.name for o in context.scene.objects
                   if o is not obj and motion_io.is_motion_track(o)]
         setattr(obj, motion_io.MOTION_FLAG, True)
-        obj.rotation_mode = "QUATERNION"
+        motion_io.prefer_quaternion(obj)
         # Renamed only so it stands out in the outliner; the switch above is
         # what actually marks it.
         if obj.name.startswith("Empty"):
@@ -296,16 +296,24 @@ def sibling_track(animation_path):
 
 @anim_io.holding_count
 def load_motion_track(path, context, result, holders, action_name,
-                      set_frame_rate=False, own_range=False):
-    """Put a motion track above the model, as its parent's animation."""
+                      set_frame_rate=False, own_range=False, required=False):
+    """Put a motion track above the model, as its parent's animation.
 
+    *required* is True when the track is what is being imported. Then a track
+    that cannot be used is the import failing, and is said as an error; loaded
+    beside an animation it is an extra the animation does without, and the
+    same words come as a warning.
+    """
+    say = result.error if required else result.warn
+    filename = os.path.basename(path)
     try:
         track = read_track_file(path)
     except TrackError as problem:
-        result.warn(str(problem))
+        say(str(problem), fix=problem.fix)
         return None
     except OSError as problem:
-        result.warn(f"Could not read the motion track: {problem}")
+        say(f"Could not read '{filename}': {problem.strerror or problem}.",
+            fix="Check that the file is there and that it can be opened.")
         return None
 
     # One track is one actor's travel, so it goes above one thing: the
@@ -317,8 +325,20 @@ def load_motion_track(path, context, result, holders, action_name,
     if chosen is None:
         chosen = roots[0] if roots else None
     if chosen is None:
-        result.warn("Nothing the animation drives sits at the top of the "
-                    "scene, so there is nowhere to hang its movement.")
+        if required:
+            say("There is nothing in the scene for the movement track to "
+                "move: it hangs above a character's armature or a model's top "
+                "object, and the scene has neither.",
+                fix="Import the character's .4ds (and its .5ds) first, then "
+                    "this .tck.")
+        else:
+            say(f"'{filename}' was not loaded: nothing this animation drives "
+                f"sits at the top of the scene, so there is nowhere to hang "
+                f"its movement.",
+                fix=f"Import '{filename}' on its own afterwards (File > Import "
+                    f"> TCK Mafia Movement (.tck)), once the character's "
+                    f"armature or the model's top object stands at the top of "
+                    f"the scene.")
         return None
 
     if set_frame_rate:
@@ -366,6 +386,56 @@ def load_motion_track(path, context, result, holders, action_name,
     return track
 
 
+def _warn_about_scale(holder, bag, result):
+    """Say so when the movement track is scaled.
+
+    A track holds where the actor goes and which way it faces, and nothing
+    else. Blender scales everything hanging under the empty with it, so the
+    character is drawn at a size the game will not show. Read at every scale
+    key, since a scale keyed at 1 and then 2 is just as wrong.
+    """
+    curves = [anim_io.curve(bag, "scale", axis) for axis in range(3)]
+    frames = sorted({point.co[0] for fcurve in curves if fcurve is not None
+                     for point in fcurve.keyframe_points})
+    own = tuple(holder.scale)
+    samples = ([tuple(own[axis] if fcurve is None else fcurve.evaluate(frame)
+                      for axis, fcurve in enumerate(curves))
+                for frame in frames] if frames else [own])
+    delta = tuple(holder.delta_scale)
+    scaled = next((size for size in (
+        tuple(a * b for a, b in zip(sample, delta)) for sample in samples)
+        if any(abs(axis - 1.0) > 1e-4 for axis in size)), None)
+    if scaled is None:
+        return
+    spelled = ", ".join(f"{axis:g}" for axis in scaled)
+    if max(scaled) - min(scaled) > 1e-4:
+        drawn = "stretched out of shape"
+    elif abs(scaled[0] - 2.0) <= 1e-4:
+        drawn = "at twice its size"
+    elif abs(scaled[0] - 0.5) <= 1e-4:
+        drawn = "at half its size"
+    else:
+        drawn = f"at {scaled[0]:g} times its size"
+    undo = []
+    delta_off = any(abs(axis - 1.0) > 1e-4 for axis in delta)
+    if not delta_off or any(abs(axis - 1.0) > 1e-4
+                            for sample in samples for axis in sample):
+        undo.append(f"set the scale of '{holder.name}' back to 1 (Object > "
+                    f"Clear > Scale)")
+        if frames:
+            undo.append("delete its scale keys")
+    if delta_off:
+        undo.append(f"set the Delta Scale of '{holder.name}' back to 1 under "
+                    f"Object Properties > Transform > Delta Transform")
+    fix = (", ".join(undo[:-1]) + " and " + undo[-1] if len(undo) > 1
+           else undo[0])
+    result.warn(
+        f"The movement track '{holder.name}' is scaled ({spelled}), so "
+        f"Blender draws the character {drawn}. A movement track holds only "
+        f"position and facing, so in game the character keeps its own size.",
+        fix=fix[0].upper() + fix[1:] + ".")
+
+
 def build_motion_track(holder, scene, period, result):
     """Read a motion holder's curves back into a track, sampled by the clock."""
 
@@ -373,10 +443,9 @@ def build_motion_track(holder, scene, period, result):
     if bag is None:
         return None
     location = [anim_io.curve(bag, "location", axis) for axis in range(3)]
-    turning = [anim_io.curve(bag, "rotation_quaternion", axis)
-               for axis in range(4)]
     if not any(location):
         return None
+    _warn_about_scale(holder, bag, result)
 
     rate = anim_io.scene_frame_rate(scene)
     duration = int(round((scene.frame_end - scene.frame_start)
@@ -387,10 +456,12 @@ def build_motion_track(holder, scene, period, result):
         place = Vector(tuple(
             curve.evaluate(frame) if curve else 0.0 for curve in location))
         track.positions.append(anim_io.to_file_vector(place))
-        if any(turning):
-            turn = Quaternion(tuple(
-                curve.evaluate(frame) if curve else default
-                for curve, default in zip(turning, (1.0, 0.0, 0.0, 0.0))))
+        # The turning is read in the empty's own rotation mode, the one
+        # Blender reads: an empty left on the default Euler keys its turns on
+        # the Euler channel, and reading only the quaternion one wrote such a
+        # track with no facing at all, so in game the actor never turned.
+        turn = anim_io.turn_at(bag, holder, frame)
+        if turn is not None:
             track.directions.append(anim_io.to_file_vector(
                 motion_io.rotation_to_direction(turn)))
     if track.positions:

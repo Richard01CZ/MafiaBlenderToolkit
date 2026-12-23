@@ -145,7 +145,65 @@ def event_label(value):
 
 
 class AnimationError(Exception):
-    """The bytes are not an animation this addon can read."""
+    """The bytes are not an animation this addon can read.
+
+    *fix* says what to do about it, worked out where the cause is known: a
+    file cut short wants an undamaged copy, a model given a .5ds name wants the
+    other importer, and only a real version mismatch wants the game's own.
+    """
+
+    def __init__(self, message, fix=None):
+        super().__init__(message)
+        self.fix = fix
+
+
+#: What to do about a file that is cut short or otherwise damaged.
+DAMAGED_FIX = ("Use an undamaged copy (the game's own animations are in its "
+               "anims folder), or export it again from its .blend.")
+
+#: The one export that can end an animation on its last key rather than on the
+#: scene's end frame, by the menu entry that opens it. Check Animation and the
+#: model export always use the scene's end frame.
+ANIMATION_EXPORT_MENU = "File > Export > 5DS Mafia Animation (.5ds)"
+
+#: Where an animation's end comes from, said with a fix about the end. The same
+#: rules run in Check Animation and in both exports, so a fix about the end has
+#: to hold whichever way the end was set.
+WHERE_IT_ENDS = (f"It ends on the scene's end frame, or on its last key when "
+                 f"the .5ds is exported on its own ({ANIMATION_EXPORT_MENU}) "
+                 f"with Use Scene Frame Range off.")
+
+#: How the add-on's other files start, so a file picked by mistake is named for
+#: what it is, with the File > Import entry that opens it: ``(first bytes,
+#: what it is, menu entry)``. A movement track has no magic of its own; it
+#: starts with its version, 4.
+_OTHER_FORMATS = (
+    (b"4DS\x00", "a 4DS model", "4DS Mafia Model (.4ds)"),
+    (b"6DS\x00", "a 6DS shadow", "6DS Mafia Shadow (.6ds)"),
+    (b"\x04\x00\x00\x00", "a TCK movement track", "TCK Mafia Movement (.tck)"),
+)
+
+
+def _damaged(name):
+    """The error for a file that ends, or points, past its own end."""
+    return AnimationError(
+        f"'{name}' ends before the animation does, so it cannot be read: the "
+        f"file is cut short or damaged.", fix=DAMAGED_FIX)
+
+
+def _not_an_animation(raw, name):
+    """The error for a file that does not start the way an animation does."""
+    for magic, what, menu in _OTHER_FORMATS:
+        if bytes(raw[:4]) == magic:
+            return AnimationError(
+                f"'{name}' is not an animation: it starts the way {what} "
+                f"does.",
+                fix=f"Import it with File > Import > {menu}, or pick the "
+                    f"right .5ds file.")
+    return AnimationError(
+        f"'{name}' is not an animation: it does not start the way one does.",
+        fix=f"Pick the right .5ds file. If this is one, it is damaged: "
+            f"{DAMAGED_FIX[0].lower()}{DAMAGED_FIX[1:]}")
 
 
 @dataclass
@@ -211,9 +269,11 @@ class Animation:
 
 # ── Reading ───────────────────────────────────────────────────────────────────
 def _string_at(raw, offset):
+    # A name that never ends, or starts past the end, is a file cut short: the
+    # caller words it, since only it knows the file's name.
     end = raw.find(b"\x00", offset)
     if end < 0:
-        raise AnimationError(f"a track name at {offset} runs off the end")
+        raise struct.error("a track name runs off the end")
     return raw[offset:end].decode(STRING_ENCODING, errors="replace")
 
 
@@ -269,17 +329,37 @@ def _read_named_notes(raw, offset, keys):
 
 
 def read_animation(raw, name="<animation>"):
-    """Parse *raw* into an :class:`Animation`."""
+    """Parse *raw* into an :class:`Animation`.
+
+    *name* is the file's own name, which every message names it by. Anything
+    that reads past the end - a file cut short, or an offset pointing beyond
+    it - is said as that, rather than as whatever the read happened to trip
+    over first.
+    """
+    if not raw:
+        raise AnimationError(f"'{name}' is empty, so there is no animation "
+                             f"in it.", fix=DAMAGED_FIX)
+    if bytes(raw[:4]) != FILE_MAGIC:
+        if len(raw) < len(FILE_MAGIC) and FILE_MAGIC.startswith(bytes(raw)):
+            raise _damaged(name)
+        raise _not_an_animation(raw, name)
     if len(raw) < HEADER_SIZE + 4:
-        raise AnimationError(f"{name}: too short to be an animation")
-    if raw[:4] != FILE_MAGIC:
-        raise AnimationError(f"{name}: not a 5DS file (starts {raw[:4]!r})")
+        raise _damaged(name)
     version = struct.unpack_from("<H", raw, 4)[0]
     if version != ANIMATION_VERSION:
         raise AnimationError(
-            f"{name}: 5DS version {version} is not supported (this addon "
-            f"reads version {ANIMATION_VERSION})")
+            f"'{name}' is a version {version} animation, and only version "
+            f"{ANIMATION_VERSION} can be read, the one the game loads.",
+            fix=f"Use a version {ANIMATION_VERSION} animation - the ones in "
+                f"the game's anims folder.")
+    try:
+        return _read_blob(raw, name, version)
+    except struct.error:
+        raise _damaged(name) from None
 
+
+def _read_blob(raw, name, version):
+    """The tracks of an animation whose header has been checked."""
     timestamp = struct.unpack_from("<Q", raw, 6)[0]
     track_count, end_frame = struct.unpack_from("<HH", raw, HEADER_SIZE)
 
@@ -294,11 +374,11 @@ def read_animation(raw, name="<animation>"):
         offset = data_offset + HEADER_SIZE
         flags = struct.unpack_from("<I", raw, offset)[0]
         offset += 4
-        unknown = flags & ~KEY_FLAGS
-        if unknown:
+        if flags & ~KEY_FLAGS:
             raise AnimationError(
-                f"{name}: track '{track.name}' has unknown key flags "
-                f"0x{unknown:X}")
+                f"'{name}' has a track, '{track.name}', with kinds of key the "
+                f"game does not know, so it cannot be read: the file is "
+                f"damaged, or was not made for this game.", fix=DAMAGED_FIX)
 
         # Only the arrays the flag word names are present, always in the one
         # order the game walks them.
@@ -319,8 +399,9 @@ def read_animation(raw, name="<animation>"):
 
 
 def read_animation_file(path):
+    import os
     with open(path, "rb") as handle:
-        return read_animation(handle.read(), name=str(path))
+        return read_animation(handle.read(), name=os.path.basename(str(path)))
 
 
 # ── Writing ───────────────────────────────────────────────────────────────────
@@ -430,11 +511,22 @@ def validate_animation(animation, fail, warn):
     other than what was written.
     """
     if len(animation.tracks) > MAX_U16:
-        fail(f"An animation holds up to {MAX_U16} tracks; this one has "
-             f"{len(animation.tracks)}.")
-    if not 0 <= animation.end_frame <= MAX_U16:
-        fail(f"An animation can be at most {MAX_U16} frames long; this one "
-             f"says {animation.end_frame}.")
+        fail(f"The animation has {len(animation.tracks):,} tracks, and an "
+             f"animation can hold at most {MAX_U16:,}.",
+             fix="Split the animation into several files.")
+    # The one length check, shared by Check Animation and both exports, so
+    # the three can never word it differently - and so its fix says where the
+    # end comes from rather than assuming one: a key past the limit is refused
+    # on its own, below, with its own fix.
+    if animation.end_frame > MAX_U16:
+        fail(f"The animation runs to frame {animation.end_frame:,}, and an "
+             f"animation can run to frame {MAX_U16:,} at the most.",
+             fix=f"End the animation by frame {MAX_U16:,}, or split it into "
+                 f"several files. {WHERE_IT_ENDS}")
+    elif animation.end_frame < 0:
+        fail(f"The animation ends at frame {animation.end_frame:,}, before "
+             f"frame 0, where every animation starts.",
+             fix=f"End the animation on frame 0 or later. {WHERE_IT_ENDS}")
 
     seen = {}
     for track in animation.tracks:
@@ -447,13 +539,20 @@ def validate_animation(animation, fail, warn):
         seen[track.name] = True
 
 
+#: What one key of each kind is called in a message.
+_KEY_WORDS = {KEY_ROTATION: "rotation key", KEY_POSITION: "position key",
+              KEY_SCALE: "scale key", KEY_NOTE: "event cue",
+              KEY_NOTE_STRING: "named event cue"}
+
+
 def _validate_track(animation, track, fail, warn):
     flags = track.flags
-    unknown = flags & ~KEY_FLAGS
-    if unknown:
-        fail(f"Track '{track.name}' sets flag bits 0x{unknown:X}, which the "
+    if flags & ~KEY_FLAGS:
+        fail(f"Track '{track.name}' has kinds of key switched on that the "
              f"game does not know.",
-             fix="Clear them, or switch the track back to automatic flags.")
+             fix="Turn Automatic Key Flags back on for the track in the 5DS "
+                 "Animation panel (for a joint, select it in Pose Mode "
+                 "first).")
 
     if (track.notes or track.named_notes) and track.name != NOTIFY_TRACK:
         if track.name.lower() == NOTIFY_TRACK:
@@ -488,25 +587,91 @@ def _validate_track(animation, track, fail, warn):
                  fix=f"Turn {label} off, or put the track back on automatic "
                      f"flags.")
 
+        word = _KEY_WORDS[flag]
         if len(keys) > MAX_U16:
-            fail(f"Track '{track.name}' has {len(keys)} {label.lower()} keys; "
-                 f"the format holds {MAX_U16}.")
+            fail(f"Track '{track.name}' has {len(keys):,} {word}s, and a track "
+                 f"can hold at most {MAX_U16:,} of them.",
+                 fix="Remove keys the track does not need (in the Graph "
+                     "Editor, select its keys and use Key > Density > Clean "
+                     "Keyframes), or split the animation into several "
+                     "files.")
         frames = [frame for frame, _ in keys]
-        if any(frame > MAX_U16 or frame < 0 for frame in frames):
-            fail(f"Track '{track.name}' has a {label.lower()} key outside "
-                 f"frame 0..{MAX_U16}.")
+        early = [frame for frame in frames if frame < 0]
+        late = [frame for frame in frames if frame > MAX_U16]
+        if early:
+            fail(f"Track '{track.name}' has a {word} at frame {min(early):,}, "
+                 f"before the animation starts: keys have to sit between "
+                 f"frame 0 and frame {MAX_U16:,}.",
+                 fix="Move the key to frame 0 or later, or move every key "
+                     "along so the animation starts at frame 0 (select all "
+                     "keys in the Dope Sheet and move them).")
+        if late:
+            fail(f"Track '{track.name}' has a {word} at frame {max(late):,}, "
+                 f"and keys have to sit between frame 0 and frame "
+                 f"{MAX_U16:,}.",
+                 fix=f"Move the key to frame {MAX_U16:,} or earlier, or split "
+                     f"the animation into several files.")
         if frames != sorted(frames):
-            warn(f"Track '{track.name}' has {label.lower()} keys out of order. "
-                 f"The game walks them forwards and never sorts them.",
+            warn(f"Track '{track.name}' has {word}s out of order. The game "
+                 f"walks them forward and never sorts them.",
                  fix="Sort the keys by frame.")
         if len(set(frames)) != len(frames):
-            warn(f"Track '{track.name}' has two {label.lower()} keys on the "
-                 f"same frame; the game uses whichever it reaches first.")
-        if frames and frames[-1] > animation.end_frame:
-            warn(f"Track '{track.name}' has {label.lower()} keys past frame "
-                 f"{animation.end_frame}, where the animation ends, so they "
-                 f"never play.",
-                 fix="Move the end of the animation past the last key.")
+            shared = min(frame for frame in set(frames)
+                         if frames.count(frame) > 1)
+            warn(f"Track '{track.name}' has two {word}s on frame {shared:,}. "
+                 f"The game moves toward the first of them and jumps to the "
+                 f"second on that frame.",
+                 fix="Keep one key on that frame. For a jump, put the key it "
+                     "jumps from on the frame before.")
+
+    # Keys past the end, said once for the track whatever kinds they are, so
+    # one problem reads as one message.
+    past = [(flag, max(frame for frame, _ in track.keys_for(flag)))
+            for flag in KEY_ORDER
+            if track.keys_for(flag)
+            and max(frame for frame, _ in track.keys_for(flag))
+            > animation.end_frame]
+    if past and animation.end_frame >= 0:
+        last = max(frame for _flag, frame in past)
+        kinds = " and ".join(_KEY_WORDS[flag].rsplit(" ", 1)[0]
+                             for flag, _frame in past)
+        noun = "cues" if all(flag & KEY_NOTE_ANY for flag, _ in past) \
+            else "keys"
+        # Said the same way by Check Animation and both exports, and only the
+        # .5ds export on its own has Use Scene Frame Range, so it is named by
+        # its menu entry. Off, it ends the animation on its last key - named
+        # event cues not counted - so it is offered only where it would reach
+        # every key named here.
+        if any(flag != KEY_NOTE_STRING and frame == last
+               for flag, frame in past):
+            fix = (f"Set the scene's end frame to {last:,} or later, or "
+                   f"export the .5ds on its own ({ANIMATION_EXPORT_MENU}) "
+                   f"with Use Scene Frame Range off, which ends the animation "
+                   f"on its last key.")
+        else:
+            fix = (f"Move the {noun} to frame {animation.end_frame:,} or "
+                   f"earlier, or set the scene's end frame to {last:,} or "
+                   f"later - and, exporting the .5ds on its own "
+                   f"({ANIMATION_EXPORT_MENU}), keep Use Scene Frame Range "
+                   f"on.")
+        warn(f"Track '{track.name}' has {kinds} {noun} up to frame {last:,}, "
+             f"past frame {animation.end_frame:,} where the animation ends, "
+             f"so they never play.",
+             fix=fix)
+
+    # A cue's value is one 16-bit number in the file. Anything else has
+    # nothing it could be written as.
+    wild = [(frame, value) for frame, value in track.notes
+            if not 0 <= value <= MAX_U16]
+    if wild:
+        frame, value = wild[0]
+        more = (f" (and {len(wild) - 1} more)" if len(wild) > 1 else "")
+        fail(f"Track '{track.name}' has an event cue of {value:,} at frame "
+             f"{frame}{more}, and a cue holds a whole number from 0 to "
+             f"{MAX_U16:,}.",
+             fix=f"Remove that cue in the Events panel and add the event it "
+                 f"should be, or set its value to a whole number from 0 to "
+                 f"{MAX_U16:,} in the Graph Editor.")
 
     if len(track.notes) % 2 == 0 and track.notes:
         warn(f"Track '{track.name}' has an even number of event cues "

@@ -70,6 +70,16 @@ GRAPH_VERSION = 4
 #: Where that number is kept, on the node tree itself.
 GRAPH_STAMP = "ls3d_graph_version"
 
+#: Every node the preview is built from carries a label starting with this,
+#: and always has, which is how a rebuild tells its own nodes from the ones a
+#: material had before it.
+PREVIEW_LABEL_PREFIX = "LS3D_"
+
+#: The frame a material's own nodes are set aside in when the preview is built
+#: over them. Not a preview label on purpose: what it holds belongs to the
+#: material's author, so a later rebuild leaves it be.
+NL_KEPT = "Set aside: this material's own nodes"
+
 # ── Node labels ───────────────────────────────────────────────────────────────
 # Labels rather than names, because Blender uniquifies names but leaves labels
 # alone, so these survive a copy of the material.
@@ -407,8 +417,61 @@ ALWAYS_MATCHES = 1e6
 
 
 # ── Graph construction ────────────────────────────────────────────────────────
+def _own_nodes(nodes):
+    """The nodes in a tree that the preview did not build.
+
+    Blender's own starting pair - a Principled BSDF and a Material Output,
+    which every new material is given - is nobody's work, and goes with the
+    preview's old nodes.
+    """
+    own = [node for node in nodes
+           if not node.label.startswith(PREVIEW_LABEL_PREFIX)]
+    if sorted(node.bl_idname for node in own) == [
+            "ShaderNodeBsdfPrincipled", "ShaderNodeOutputMaterial"]:
+        return []
+    return own
+
+
+def _set_aside(nodes, own, output):
+    """Move a material's own nodes out of the preview's way, into a frame.
+
+    They are kept rather than thrown away - setting a 4DS texture used to wipe
+    them without a word - but the preview's output is the one drawn. Moved
+    only the first time; once in their frame they stay where they were put.
+    """
+    for node in own:
+        if (node.bl_idname == "ShaderNodeOutputMaterial"
+                and node.target != "ALL"):
+            # An output kept for one renderer only would be drawn by that
+            # renderer in place of the preview's, active or not.
+            node.target = "ALL"
+    output.is_active_output = True
+    if any(node.bl_idname == "NodeFrame" and node.label == NL_KEPT
+           for node in own):
+        return
+    loose = [node for node in own if node.parent is None]
+    built = [node for node in nodes
+             if node.label.startswith(PREVIEW_LABEL_PREFIX)]
+    if not loose or not built:
+        return
+    frame = nodes.new("NodeFrame")
+    frame.label = NL_KEPT
+    for node in loose:
+        node.parent = frame
+    # Below the preview, lined up with its left edge. A node's location is its
+    # top left corner, and a frame carries its nodes along when it moves.
+    left = min(node.location.x for node in built)
+    bottom = min(node.location.y for node in built) - 500.0
+    frame.location = (left - min(node.location.x for node in loose),
+                      bottom - max(node.location.y for node in loose))
+
+
 def rebuild_material_nodes(mat):
-    """Build the full preview graph from scratch, discarding any existing nodes."""
+    """Build the full preview graph from scratch.
+
+    The preview's own nodes are thrown away and built again. Any others the
+    material has are kept, set aside in a frame below it.
+    """
     if mat is None or _held:
         return
 
@@ -416,7 +479,11 @@ def rebuild_material_nodes(mat):
     tree = mat.node_tree
     nodes = tree.nodes
     links = tree.links
-    nodes.clear()
+    own = _own_nodes(nodes)
+    kept = {node.name for node in own}
+    for node in list(nodes):
+        if node.name not in kept:
+            nodes.remove(node)
 
     def add(node_type, label, x, y):
         node = nodes.new(node_type)
@@ -644,6 +711,8 @@ def rebuild_material_nodes(mat):
 
     output = add("ShaderNodeOutputMaterial", NL_OUTPUT, 960, 100)
     links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    if own:
+        _set_aside(nodes, own, output)
 
     tree[GRAPH_STAMP] = GRAPH_VERSION
     sync_material_flags(mat)
@@ -838,7 +907,10 @@ def sync_material_flags(mat):
 
     # ── Surface color ────────────────────────────────────────────────────────
     # The game paints with the material's diffuse color only where there is no
-    # texture to paint with instead, or where Tint by Colors asks for both.
+    # texture to paint with instead, or where Tint by Colors asks for both. It
+    # settles that for a whole mesh - one material asking for it is enough, and
+    # the colors are the first material's; here each material answers for
+    # itself.
     if tint:
         colored = flag(C.MTL_DIFFUSE_COLORED)
         if diffuse_on:

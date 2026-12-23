@@ -437,14 +437,14 @@ class LS3D_GT_BoxRing(bpy.types.Gizmo):
         self.start_mouse = (event.mouse_region_x, event.mouse_region_y)
         return {"RUNNING_MODAL"}
 
-    def modal(self, context, event, tweak):
+    def modal(self, context, event, _tweak):
         angle = screen_angle(context, self.matrix_basis, self.start_mouse,
                              (event.mouse_region_x, event.mouse_region_y))
         if angle is None:
             return {"RUNNING_MODAL"}
-        if "PRECISE" in tweak:
+        if event.shift:
             angle *= PRECISE_FACTOR
-        if "SNAP" in tweak:
+        if event.ctrl:
             step = math.radians(5.0)
             angle = round(angle / step) * step
         center, size, turn = turned_box(self.armature, self.bone_name,

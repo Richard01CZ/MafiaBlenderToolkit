@@ -49,7 +49,7 @@
 
 ## 🚀 Quick Start
 
-1. **Download** — grab `mafia-toolkit-1.1.0.zip` from [Releases](https://github.com/Richard01CZ/MafiaBlenderToolkit/releases/latest).
+1. **Download** — grab `mafia-toolkit-1.2.0.zip` from [Releases](https://github.com/Richard01CZ/MafiaBlenderToolkit/releases/latest).
 2. **Install** — in Blender, `Edit ▸ Preferences ▸ Add-ons ▸ Install from Disk…`, pick the zip, and switch **Mafia Toolkit** on.
 3. **Set the texture folder** — in the add-on preferences, point **Texture Folder** at your Mafia `maps` folder, or imports come in grey.
 4. **Import** — `File ▸ Import ▸ 4DS Mafia Model` — and you're in.

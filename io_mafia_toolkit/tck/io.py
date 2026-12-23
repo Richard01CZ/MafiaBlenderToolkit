@@ -38,6 +38,25 @@ def is_motion_track(obj):
                 and getattr(obj, MOTION_FLAG, False))
 
 
+def prefer_quaternion(obj):
+    """Put a new movement empty on quaternion rotation, as an import does.
+
+    Only when nothing keys its rotation yet. One already turned by keys in
+    another mode keeps that mode: switching would leave the keys behind on a
+    channel Blender no longer reads, and the export reads the turning off
+    whichever channel the mode keys anyway. True when the mode was changed.
+    """
+    anim_io = module("5ds.io")
+    path, count, _rest = anim_io.rotation_channel(obj)
+    if path == "rotation_quaternion":
+        return False
+    bag = anim_io.channelbag(obj)
+    if any(anim_io.curve(bag, path, axis) for axis in range(count)):
+        return False
+    obj.rotation_mode = "QUATERNION"
+    return True
+
+
 def motion_holder(obj):
     """The empty carrying *obj*'s world movement, or ``None``."""
     parent = obj.parent

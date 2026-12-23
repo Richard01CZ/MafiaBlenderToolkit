@@ -45,9 +45,12 @@ def read_geometry(reader):
             # has nothing to borrow from, which is a corrupt file rather than a
             # shape the format allows.
             if not geom.lods:
+                # Said without saying whose: the document reader puts the
+                # frame and the file in front of it.
                 raise FormatError(
-                    "the first LOD says it reuses an earlier LOD's vertices, "
-                    "and there is no earlier LOD."
+                    "its first level of detail says it reuses the vertices of "
+                    "an earlier level, and there is no earlier level, so the "
+                    "file is damaged."
                 )
             shared = len(geom.lods[0].vertices)
             raw = reader.f32_array(shared * 2)

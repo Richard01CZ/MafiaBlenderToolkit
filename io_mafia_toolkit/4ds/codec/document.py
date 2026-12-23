@@ -37,7 +37,12 @@ unrecognized frame or visual type cannot be skipped — the reader raises instea
 of guessing, because guessing turns one unknown frame into a file full of noise.
 """
 
-from ...common.binary import BinaryReader, BinaryWriter, FormatError
+import os
+
+from ...common.binary import (
+    DAMAGED_FILE_FIX, BinaryReader, BinaryWriter, FormatError, TruncatedError,
+    file_called,
+)
 from ...common.constants import (
     FRAME_DUMMY, FRAME_EMITOR, FRAME_JOINT, FRAME_LIGHT, FRAME_OCCLUDER,
     FRAME_TYPE_COUNT, VISUAL_TYPE_COUNT,
@@ -59,22 +64,60 @@ class UnsupportedFeatureError(FormatError):
     """The file uses a frame or visual type this addon cannot parse."""
 
 
-def _describe_frame(index, frame_type, visual_type):
+def _frame_kind(frame_type, visual_type):
     label = FRAME_TYPE_NAMES.get(frame_type, f"unknown type {frame_type}")
     if visual_type is not None:
         label += f" / {VISUAL_TYPE_NAMES.get(visual_type, f'unknown visual {visual_type}')}"
-    return f"frame {index} ({label})"
+    return label
+
+
+def _describe_frame(index, frame_type, visual_type):
+    return f"frame {index} ({_frame_kind(frame_type, visual_type)})"
 
 
 # ── Reading ───────────────────────────────────────────────────────────────────
-def read_frame(reader, index):
-    frame = Frame()
+def _check_material_ids(geometry, where, name, material_count):
+    """A face group naming a material the file does not have.
+
+    The game refuses the file there as damaged. Said in so many words, rather
+    than left to fail further on, where a misread count asks for more bytes
+    than the file holds and says nothing of why.
+    """
+    if material_count is None:
+        return
+    for lod in geometry.lods:
+        for group in lod.face_groups:
+            if group.material_id > material_count:
+                raise FormatError(
+                    f"{where} '{name}': one of its face groups names material "
+                    f"{group.material_id}, and the file has only "
+                    f"{material_count}. The game refuses the file as damaged, "
+                    f"and nothing after this point can be read. A mesh with "
+                    f"more than 65,535 triangles of one material, written by "
+                    f"an earlier version of this add-on, looks exactly like "
+                    f"this: its triangle count did not fit, so the rest of the "
+                    f"mesh is read from the wrong place.",
+                    fix="Export it again from its .blend: this version of the "
+                        "add-on refuses such a mesh rather than write it.")
+
+
+def read_frame(reader, index, material_count=None, frame=None):
+    """Read frame *index* into *frame*, or into a new one, and return it.
+
+    A frame handed in is filled as far as the read gets, so whoever reads the
+    whole file can say which frame - by name, once that is read - a file cut
+    short ends in.
+    """
+    frame = frame if frame is not None else Frame()
     frame.frame_type = reader.u8()
     if not 0 < frame.frame_type < FRAME_TYPE_COUNT:
         raise UnsupportedFeatureError(
-            f"frame {index} at offset {reader.pos - 1}: frame type "
-            f"{frame.frame_type} does not exist. The game refuses to load a "
-            f"file naming one, and nothing after it can be read.")
+            f"The type of frame {index} in "
+            f"{file_called(reader.name, capital=False)} is "
+            f"{frame.frame_type}, and frame type {frame.frame_type} does not "
+            f"exist. The game refuses to load a file naming one, and nothing "
+            f"after that frame can be read.",
+            fix=DAMAGED_FILE_FIX)
 
     if frame.frame_type in SKIPPED_FRAME_TYPES:
         # Three bytes and done, exactly as the game reads it. The frame is kept
@@ -86,9 +129,12 @@ def read_frame(reader, index):
         frame.visual_type = reader.u8()
         if frame.visual_type >= VISUAL_TYPE_COUNT:
             raise UnsupportedFeatureError(
-                f"frame {index} at offset {reader.pos - 1}: visual type "
-                f"{frame.visual_type} does not exist. The game refuses to load "
-                f"a file naming one, and nothing after it can be read.")
+                f"The visual type of frame {index} in "
+                f"{file_called(reader.name, capital=False)} is "
+                f"{frame.visual_type}, and visual type {frame.visual_type} "
+                f"does not exist. The game refuses to load a file naming one, "
+                f"and nothing after that frame can be read.",
+                fix=DAMAGED_FILE_FIX)
         frame.render_flags = reader.u8()
         frame.render_flags2 = reader.u8()
 
@@ -115,6 +161,8 @@ def read_frame(reader, index):
             frame.projector = visual_blocks.read_projector(reader)
         elif visual_type in GEOMETRY_VISUAL_TYPES:
             frame.geometry = visual_blocks.read_geometry(reader)
+            _check_material_ids(frame.geometry, where, frame.name,
+                                material_count)
             if not frame.geometry.instance_id:
                 # Skin and morph data describe the mesh, so an instance that
                 # borrows another frame's mesh borrows these too.
@@ -131,11 +179,7 @@ def read_frame(reader, index):
                 # desynchronizes every frame after it.
                 frame.billboard = visual_blocks.read_billboard(reader)
         else:
-            raise UnsupportedFeatureError(
-                f"{where} at offset {reader.pos}: this visual type is not "
-                f"supported. Its payload size is unknown, so the rest of the "
-                f"file cannot be read reliably."
-            )
+            raise _unreadable(reader, index, frame)
 
     elif frame.frame_type == FRAME_SECTOR:
         frame.sector = scene_blocks.read_sector(reader)
@@ -149,61 +193,153 @@ def read_frame(reader, index):
         # A particle emitter keeps the mesh each of its particles is drawn
         # with, in the same block a visual keeps its own geometry in.
         frame.geometry = visual_blocks.read_geometry(reader)
+        _check_material_ids(frame.geometry, where, frame.name, material_count)
     elif frame.frame_type == FRAME_LIGHT:
         frame.light = scene_blocks.read_light(reader)
     elif frame.frame_type in PAYLOADLESS_FRAME_TYPES:
         pass                    # the header above is the whole frame
     else:
-        raise UnsupportedFeatureError(
-            f"{where} at offset {reader.pos}: this frame type is not supported. "
-            f"Its payload size is unknown, so the rest of the file cannot be "
-            f"read reliably."
-        )
+        raise _unreadable(reader, index, frame)
 
     return frame
 
 
-def read_document(data, name="<stream>"):
+def _unreadable(reader, index, frame):
+    """The error for a frame whose kind exists but cannot be read here.
+
+    Every kind the game builds is read above, so this is a guard for a table
+    that grows without the reader growing with it.
+    """
+    return UnsupportedFeatureError(
+        f"Frame {index} ('{frame.name}') of "
+        f"{file_called(reader.name, capital=False)} is of a kind this add-on "
+        f"cannot read ({_frame_kind(frame.frame_type, frame.visual_type)}). "
+        f"The file does not say how much a frame holds, so nothing after it "
+        f"can be read either.",
+        fix="Please report this with the file: every kind of frame the game "
+            "builds should be readable.")
+
+
+#: How the add-on's other files start, so a file picked by mistake is named for
+#: what it is, with the menu entry that opens it.
+_OTHER_FILES = {
+    b"5DS\0": ("a 5DS animation", "5DS Mafia Animation (.5ds)"),
+    b"6DS\0": ("a 6DS shadow", "6DS Mafia Shadow (.6ds)"),
+}
+
+
+def _not_a_model(name, start):
+    """The error for a file that does not start the way a model does."""
+    called = file_called(name)
+    if not start:
+        return FormatError(f"{called} is empty, so there is no model in it.",
+                           fix=DAMAGED_FILE_FIX)
+    other = _OTHER_FILES.get(bytes(start))
+    if other is not None:
+        what, menu = other
+        return FormatError(
+            f"{called} is not a 4DS model: it starts the way {what} does.",
+            fix=f"Import it with File > Import > {menu}, or pick the right "
+                f".4ds file.")
+    return FormatError(
+        f"{called} is not a 4DS model: it does not start the way one does.",
+        fix=f"Pick the right .4ds file. If this is one, it is damaged: "
+            f"{DAMAGED_FILE_FIX[0].lower()}{DAMAGED_FILE_FIX[1:]}")
+
+
+def _wrong_version(name, version):
+    """The error for a model of a version this add-on does not read.
+
+    Naming the game a version belongs to saves the next person working out
+    whether they have a corrupt file or simply one from elsewhere.
+    """
+    called = file_called(name)
+    mafia = SUPPORTED_VERSIONS[0]
+    whose = VERSION_NAMES.get(version)
+    if whose:
+        return UnsupportedFeatureError(
+            f"{called} is a 4DS model of version {version}, which is "
+            f"{whose}'s, and this add-on reads Mafia's, version {mafia}.",
+            fix=f"Use the model made for Mafia: one made for {whose} has to be "
+                f"rebuilt for Mafia before it can be opened here.")
+    # Not called damaged outright: the game's own models folder holds two
+    # intact files of other versions, which it cannot load either.
+    return UnsupportedFeatureError(
+        f"{called} says it is a 4DS model of version {version}. The game "
+        f"loads only version {mafia} models, so it cannot use this file as it "
+        f"is, and this add-on reads only version {mafia} too.",
+        fix=f"Use a version {mafia} model instead. If this file is meant to "
+            f"be a Mafia model, it may be damaged: "
+            f"{DAMAGED_FILE_FIX[0].lower()}{DAMAGED_FILE_FIX[1:]}")
+
+
+def _frame_failure(exc, name, index, frame, skipped):
+    """*exc*, raised while reading frame *index*, said of that frame."""
+    named = f" ('{frame.name}')" if frame.name else ""
+    if isinstance(exc, TruncatedError):
+        kind, fix = TruncatedError, DAMAGED_FILE_FIX
+        message = (f"{file_called(name)} ends in the middle of frame "
+                   f"{index}{named}, so it cannot be read: the file is cut "
+                   f"short or damaged.")
+    elif exc.fix is None:
+        # Said by a block reader, which does not know whose block it reads.
+        kind, fix = type(exc), DAMAGED_FILE_FIX
+        message = (f"Frame {index}{named} of "
+                   f"{file_called(name, capital=False)}: {exc}")
+    else:
+        kind, fix, message = type(exc), exc.fix, str(exc)
+    if skipped:
+        # The likeliest reason, and one the plain error cannot say: a tool that
+        # wrote the usual frame header after a Sound or Area frame, which the
+        # game never reads, so everything from there on is out of step.
+        message += (f" Frame {skipped[0]} is a Sound or Area frame, of which "
+                    f"the game reads only its type and the frame it hangs "
+                    f"from; if whatever wrote this file stored more for it, "
+                    f"every frame after it is read from the wrong place, in "
+                    f"game too.")
+    return kind(message, fix=fix)
+
+
+def read_document(data, name=None):
+    """Parse *data* into a :class:`Document`.
+
+    *name* is the file's own name, used in what an error says; leave it out
+    and the error says "the file".
+    """
     reader = BinaryReader(data, name)
 
-    if reader._take(4) != MAGIC:
-        raise FormatError(f"{name}: not a 4DS file (bad magic bytes)")
+    start = bytes(data[:len(MAGIC)])
+    if start != MAGIC:
+        raise _not_a_model(name, start)
+    reader.skip(len(MAGIC))
 
     doc = Document()
     doc.version = reader.u16()
     if doc.version not in SUPPORTED_VERSIONS:
-        # Naming the game a version belongs to saves the next person working out
-        # whether they have a corrupt file or simply one from elsewhere.
-        whose = VERSION_NAMES.get(doc.version)
-        raise UnsupportedFeatureError(
-            f"{name}: 4DS version {doc.version} is not supported"
-            + (f" - that is {whose}'s own version" if whose else "")
-            + f". This addon reads version {SUPPORTED_VERSIONS[0]}, "
-              f"{VERSION_NAMES[SUPPORTED_VERSIONS[0]]}."
-        )
+        raise _wrong_version(name, doc.version)
     doc.timestamp = reader._unpack("<Q", 8)[0]
 
     for index in range(reader.u16()):
         try:
             doc.materials.append(read_material(reader))
+        except TruncatedError as exc:
+            raise TruncatedError(
+                f"{file_called(name)} ends in the middle of material "
+                f"{index + 1}, so it cannot be read: the file is cut short or "
+                f"damaged.", fix=DAMAGED_FILE_FIX) from exc
         except FormatError as exc:
-            raise FormatError(f"{name}: material {index + 1}: {exc}") from exc
+            raise type(exc)(
+                f"Material {index + 1} of {file_called(name, capital=False)}: "
+                f"{exc}", fix=exc.fix or DAMAGED_FILE_FIX) from exc
 
     skipped = []
     for index in range(reader.u16()):
+        frame = Frame()
         try:
-            frame = read_frame(reader, index + 1)
+            read_frame(reader, index + 1, len(doc.materials), frame)
         except FormatError as exc:
-            if not skipped:
-                raise
-            # The likeliest reason, and one the plain error cannot say: a tool
-            # that wrote the usual frame header after a Sound or Area frame, which
-            # the game never reads, so everything from there on is out of step.
-            raise type(exc)(
-                f"{exc}. Frame {skipped[0]} is a Sound or Area frame, which the "
-                f"game reads as three bytes and nothing more; if whatever wrote "
-                f"this file stored more for it, every frame after it is read "
-                f"from the wrong place, in game too.") from exc
+            raise _frame_failure(exc, name, index + 1, frame,
+                                 skipped) from exc
         if frame.frame_type in SKIPPED_FRAME_TYPES:
             skipped.append(index + 1)
         doc.frames.append(frame)
@@ -218,7 +354,9 @@ def read_document(data, name="<stream>"):
 
 def read_file(filepath):
     with open(filepath, "rb") as handle:
-        return read_document(handle.read(), filepath)
+        # Messages name the file by its own name: the whole path says nothing
+        # the person does not know and pushes the point off the line.
+        return read_document(handle.read(), os.path.basename(filepath))
 
 
 # ── Writing ───────────────────────────────────────────────────────────────────

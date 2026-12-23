@@ -13,6 +13,8 @@ file while the UI reported only that the export had failed.
 """
 
 
+import re
+
 import bpy
 from mathutils import Quaternion, Vector
 
@@ -30,6 +32,15 @@ from .export_payloads import PayloadsMixin
 from .export_util import ExportError
 from .validation import (validate_armature, validate_influence_boxes,
                          validate_text_length)
+
+#: The number Blender puts after a name to keep a copy's apart: 'lamp.001'.
+_BLENDER_NUMBER = re.compile(r"\.\d{3}$")
+
+#: The file counts its materials and its frames in two bytes each, and a
+#: frame names its parent by number in two bytes as well.
+MAX_MATERIALS = 0xFFFF
+MAX_FRAMES = 0xFFFF
+
 
 class _Silent:
     """A report that hears everything and says nothing.
@@ -99,6 +110,11 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
         self._posed_matrices = {}           # armature -> {bone: where posed}
         self.animated_now = None            # tracks counted before the
         #                                     animation was taken off
+        self.animated_in_scene = None       # the same, over the whole scene
+        self.animated_armatures = set()     # armatures whose animation the
+        #                                     export took off
+        self.drawn_bones = {}               # armature -> {bone: where Blender
+        #                                     draws it, constraints and all}
 
     # ── entry point ───────────────────────────────────────────────────────────
     def build(self):
@@ -108,6 +124,7 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
         self._collect_materials()
         self._order_frames()
         self._assign_frame_ids()
+        self._check_counts()
         self._raise_if_errors()
 
         doc = Document(version=C.VERSION_MAFIA, timestamp=current_filetime())
@@ -115,6 +132,7 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
         self.report.stage("Materials")
         self.report.span(5, 20)
         total = len(self.materials)
+        self.unchecked_textures = []
         for index, source in enumerate(self.materials, start=1):
             built = self._build_material(source)
             self.report.item("Mat", index, total, describe.material_line(
@@ -122,6 +140,7 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
                 (built.diffuse_texture, built.alpha_texture,
                  built.env_texture)))
             doc.materials.append(built)
+        self._warn_unchecked_textures()
         scene = bpy.context.scene
         doc.animated_object_count = scene.ls3d_animated_object_count
         self._check_animated_count(scene)
@@ -166,6 +185,7 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
                         f"Armature '{armature.name}' is posed, so the model is "
                         f"written as it is posed.")
                     self._warn_about_animation(armature)
+                    self._warn_about_posed_scale(armature)
                     continue
             rest = edit_rest(armature)
             if rest is None:
@@ -185,9 +205,13 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
         and the two no longer agree: in game the animation would carry the
         model from its own rest, not from the pose that was exported.
         """
+        # The export has already taken the animation off by now, to see the
+        # model at rest, so what it took counts as well as what is still on.
         animation = armature.animation_data
-        keyed = animation is not None and (animation.action is not None
-                                           or len(animation.nla_tracks) > 0)
+        keyed = (armature in self.animated_armatures
+                 or animation is not None
+                 and (animation.action is not None
+                      or len(animation.nla_tracks) > 0))
         if not keyed:
             return
         self.report.warn(
@@ -197,6 +221,53 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
             f"in game.",
             fix="Clear the pose before exporting the model, or apply it as the "
                 "rest pose so the bones and the keys agree.")
+
+    def _check_counts(self):
+        """Refuse a model with more materials or frames than the file counts.
+
+        Both counts are two bytes, and so is the number a frame names its
+        parent by: past them a count would wrap round, and the game would read
+        a different model from the one written.
+        """
+        if len(self.materials) > MAX_MATERIALS:
+            self.fail(f"The model has {len(self.materials):,} materials, and a "
+                      f"model holds at most {MAX_MATERIALS:,}.",
+                      fix="Join materials that look the same, and delete "
+                          "unused materials named 4ds_material_N, which are "
+                          "always written.")
+        if len(self.frame_order) > MAX_FRAMES:
+            self.fail(f"The model has {len(self.frame_order):,} frames, "
+                      f"counting objects and joints, and a model holds at "
+                      f"most {MAX_FRAMES:,}.",
+                      fix="Split it into several models.")
+
+    def _warn_about_posed_scale(self, armature):
+        """Say where a pose scales a joint, which the written pose leaves out.
+
+        A pose is written as each joint's place and turn; a joint's size is
+        its Joint Scale, so a scale posed on a bone goes nowhere - while the
+        skinned mesh, read in the pose, comes out scaled by it.
+        """
+        scaled = [(bone.name, tuple(bone.scale))
+                  for bone in armature.pose.bones
+                  if any(abs(value - 1.0) > 1e-6 for value in bone.scale)]
+        if not scaled:
+            return
+        listed = [f"'{name}' ({', '.join(f'{v:.3g}' for v in scale)})"
+                  for name, scale in scaled]
+        shown = (", ".join(listed[:5]) + f" and {len(listed) - 5} more"
+                 if len(listed) > 5 else
+                 " and ".join([", ".join(listed[:-1]), listed[-1]])
+                 if len(listed) > 1 else listed[0])
+        self.report.warn(
+            f"Armature '{armature.name}' is posed with a scale on {shown}. A "
+            f"pose is written as each joint's place and turn, not its scale, "
+            f"so {'that joint goes' if len(scaled) == 1 else 'those joints go'}"
+            f" out at the scale in {'its' if len(scaled) == 1 else 'their'} "
+            f"Joint Scale field.",
+            fix="Clear the scale in Pose Mode (Alt+S), and set the scale you "
+                "want in the Joint Scale box of the 4DS Object Properties "
+                "panel, with the joint selected.")
 
     def _validate_names(self, doc):
         """Frame names and user props against the format's length byte.
@@ -210,6 +281,105 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
             validate_text_length(f"Frame name '{shown}'", frame.name, self.fail)
             validate_text_length(f"User props on frame '{shown}'",
                                  frame.user_props, self.fail)
+        self._warn_about_shared_names(doc)
+        self._warn_about_numbered_names(doc)
+
+    def _warn_about_shared_names(self, doc):
+        """Say where two frames would go out under one name.
+
+        Blender keeps object names apart, but lets a joint share its name
+        with an object, or with a joint of another armature. The game finds
+        frames by name - for animations, weapons, shots, links and scripts -
+        so only one of them can be found. None of the game's own models has
+        two frames of one name.
+        """
+        holders = {}
+        for entry, frame in zip(self.frame_order, doc.frames):
+            holders.setdefault(frame.name, []).append(entry)
+        clashes = {name: entries for name, entries in holders.items()
+                   if len(entries) > 1}
+        if not clashes:
+            return
+        crossed = []            # (name, joint entry, object)
+        rigs = {}               # name -> armatures with a joint of that name
+        for name, entries in clashes.items():
+            joints = [entry for entry in entries if isinstance(entry, tuple)]
+            objects = [entry for entry in entries
+                       if not isinstance(entry, tuple)]
+            if joints and objects:
+                crossed.append((name, joints[0], objects[0]))
+            if len(joints) > 1:
+                rigs[name] = [armature for armature, _bone in joints]
+            if len(objects) > 1 or not joints:
+                self.report.warn(
+                    f"{len(entries)} frames would be called '{name}'. The "
+                    f"game finds frames by name, so only one of them can be "
+                    f"found.",
+                    fix="Rename all of them but one.")
+        if crossed:
+            name, (armature, _bone), obj = crossed[0]
+            more = (f" The same goes for {len(crossed) - 1} other name(s): "
+                    + ", ".join(f"'{other}'" for other, _j, _o in crossed[1:5])
+                    + (" and more" if len(crossed) > 5 else "") + "."
+                    if len(crossed) > 1 else "")
+            self.report.warn(
+                f"Two frames would be called '{name}': the joint '{name}' of "
+                f"'{armature.name}' and the object '{obj.name}'. The game "
+                f"finds frames by name - for animations, weapons and shots - "
+                f"so only one of them can be found.{more}",
+                fix="Rename the object; the joint's name is the one the game "
+                    "looks for.")
+        if rigs:
+            armatures = []
+            for owners in rigs.values():
+                for armature in owners:
+                    if armature not in armatures:
+                        armatures.append(armature)
+            names = list(rigs)
+            listed = ", ".join(f"'{name}'" for name in names[:4])
+            if len(names) > 4:
+                listed += f" and {len(names) - 4} more"
+            owners = ", ".join(f"'{a.name}'" for a in armatures[:-1])
+            owners += f" and '{armatures[-1].name}'"
+            self.report.warn(
+                f"{owners} have joints of the same names ({listed}). The game "
+                f"finds frames by name - for animations, weapons and shots - "
+                f"so only one of each can be found.",
+                fix="A model holds one character: write each character to a "
+                    "file of its own (Selected Objects Only), or rename the "
+                    "joints of the one that is not a person.")
+
+    def _warn_about_numbered_names(self, doc):
+        """Say where a frame keeps the number Blender adds to a copy's name.
+
+        A copied object is called 'lamp.001', and goes out under that name -
+        while an animation, a mission or a script that means the lamp asks
+        for 'lamp'. None of the game's own frames ends that way.
+        """
+        numbered = [frame.name for frame in doc.frames
+                    if _BLENDER_NUMBER.search(frame.name)]
+        if not numbered:
+            return
+        first = numbered[0]
+        plain = _BLENDER_NUMBER.sub("", first)
+        number = first[len(plain):]
+        if len(numbered) == 1:
+            self.report.warn(
+                f"'{first}' ends in '{number}', the number Blender adds to "
+                f"keep two names apart, and it is written with it. The game "
+                f"finds frames by name, so an animation or mission entry for "
+                f"'{plain}' will not reach it.",
+                fix="Rename it to the name the game should know it by.")
+            return
+        listed = ", ".join(f"'{name}'" for name in numbered[:4])
+        if len(numbered) > 4:
+            listed += f" and {len(numbered) - 4} more"
+        self.report.warn(
+            f"{len(numbered)} frames end in a number Blender adds to keep two "
+            f"names apart ({listed}), and are written with it. The game finds "
+            f"frames by name, so an animation or mission entry for '{plain}' "
+            f"will not reach '{first}'.",
+            fix="Rename each to the name the game should know it by.")
 
     def _check_animated_count(self, scene):
         """The count the model carries against the animation the scene holds.
@@ -233,27 +403,110 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
                                                         self.source_objects))
         if not animated or animated == scene.ls3d_animated_object_count:
             return
+        typed = scene.ls3d_animated_object_count
+        are = "is" if animated == 1 else "are"
+        set_it = f"Set Animated Objects to {animated} in the 4DS Model tab"
+        if scene.ls3d_animated_count_pinned:
+            # A count typed by hand stays as typed: leaving it does not bring
+            # it back in step with the scene. The pin hands it back to the
+            # scene, whose count only ever goes up and takes in everything
+            # keyed there, so it is offered only where that comes out at
+            # what is being exported. Counted, like the rest, before the
+            # export took the animation off.
+            in_scene = (self.animated_in_scene
+                        if self.animated_in_scene is not None
+                        else anim_io.count_animated_objects(scene))
+            follows = max(typed, in_scene)
+            self.report.warn(
+                f"The model says it has {typed} animated object(s), a number "
+                f"typed by hand, but {animated} of the things being exported "
+                f"{are} animated."
+                + (" With 0 the game does not open a .5ds beside the model, "
+                   "so this animation never plays with it." if not typed
+                   else ""),
+                fix=set_it
+                    + (", or press the pin beside it (Follow The Scene) to "
+                       "let the scene count it again." if follows == animated
+                       else ".")
+                    + (" Keep 0 only if the game is not meant to play a .5ds "
+                       "of this model's name." if not typed else ""))
+            return
+        # Not typed by hand, the count still only goes up with the scene, so
+        # one above what is exported stays there until it is set.
         self.report.warn(
-            f"The model says it has {scene.ls3d_animated_object_count} "
-            f"animated object(s), but {animated} of the things being exported "
-            f"are animated.",
-            fix="Set Animated Objects to "
-                f"{animated} under Model, or leave it - it is worked out from "
-                f"the scene as you animate.")
+            f"The model says it has {typed} animated object(s), but "
+            f"{animated} of the things being exported {are} animated.",
+            fix=f"{set_it}.")
 
     def _validate_armatures(self):
         """Mesh frame and skinned-mesh rules, once per armature."""
         for armature in (o for o in self.ordered if o.type == "ARMATURE"):
-            if (self._parent_entry(armature) is not None
-                    and not self._sits_on_parent(armature)):
-                continue
             # Binding is by parent *or* Armature modifier, matching what the
             # rest of the exporter accepts - requiring a parent here would
-            # reject a mesh bound the modifier way, which exports fine.
-            skinned = skinned_meshes_of(armature, self.source_objects)
-            validate_armature(armature, skinned, self.fail, self.report.warn)
+            # reject a mesh bound the modifier way, which exports fine. Only
+            # a mesh being written counts: one left out of a selection, or
+            # kept outside the scene, is not this armature's frame.
+            skinned = skinned_meshes_of(armature, self.ordered)
+            if self._hangs_from_own_body(armature, skinned):
+                continue
+            if skinned:
+                if (self._parent_entry(armature) is not None
+                        and not self._sits_on_parent(armature)):
+                    continue
+                validate_armature(armature, skinned, self.fail,
+                                  self.report.warn)
+            else:
+                validate_armature(
+                    armature, skinned, self.fail, self.report.warn,
+                    standing=self._local_transform(armature),
+                    hangs_from=self._joints_hang_from(armature),
+                    bodies=self._bodies_left_out(armature),
+                    rigid=[obj for obj in self.ordered
+                           if obj.type == "MESH" and not self._is_skin_mesh(obj)
+                           and any(modifier.type == "ARMATURE"
+                                   and modifier.object is armature
+                                   for modifier in obj.modifiers)])
             validate_influence_boxes(armature, skinned, self.fail,
                                      self.report.warn)
+
+    def _hangs_from_own_body(self, armature, skinned):
+        """Refuse an armature parented to the very mesh it bends.
+
+        The body's frame is where the armature stands, so the armature
+        cannot also hang from that body: each would be placed by the other.
+        True when it was refused.
+        """
+        parent = armature.parent
+        if parent is None or parent not in skinned:
+            return False
+        self.fail(f"Armature '{armature.name}' is parented to '{parent.name}', "
+                  f"the mesh it bends. The body's frame is where the armature "
+                  f"stands, so the armature cannot hang from its own mesh.",
+                  fix=f"Select '{armature.name}' and press Alt+P > Clear and "
+                      f"Keep Transformation. '{parent.name}' may then be "
+                      f"parented to the armature (Ctrl+P > Object (Keep "
+                      f"Transform)) or stay unparented: its Armature modifier "
+                      f"is what binds it.")
+        return True
+
+    def _joints_hang_from(self, armature):
+        """The name of the frame a skeleton with no skinned mesh hangs its
+        joints from, or ``None`` for the model's origin."""
+        entry = self._parent_entry(armature)
+        if entry is None:
+            return None
+        if isinstance(entry, tuple):
+            return entry[1]
+        return entry.name
+
+    def _bodies_left_out(self, armature):
+        """``(mesh, in this scene, its collections)`` for every skinned mesh
+        bound to *armature* that this export does not write."""
+        scene = bpy.context.scene.objects
+        return [(obj, obj.name in scene,
+                 [collection.name for collection in obj.users_collection])
+                for obj in skinned_meshes_of(armature, bpy.data.objects)
+                if obj not in self._candidate_set]
 
     def _sits_on_parent(self, armature):
         """An armature hung on a frame has to stand on it as its mesh frame
@@ -273,13 +526,15 @@ class Exporter(MaterialsMixin, FramesMixin, PayloadsMixin):
                 and turned <= PARENT_TOLERANCE
                 and (scale - Vector(want_scale)).length <= PARENT_TOLERANCE):
             return True
-        self.fail(f"Armature '{armature.name}' hangs from "
-                  f"'{armature.parent_bone or armature.parent.name}' but does "
+        on_joint = armature.parent_type == "BONE" and armature.parent_bone
+        holder = armature.parent_bone if on_joint else armature.parent.name
+        self.fail(f"Armature '{armature.name}' hangs from '{holder}' but does "
                   f"not stand on it where its mesh frame says: something has "
                   f"moved it off.",
-                  fix="Clear the armature's transform (Object > Clear > "
-                      "Location, Rotation and Scale), and hang it on the joint "
-                      "again with the parent's own transform kept.")
+                  fix=f"Clear the armature's transform (Object > Clear > "
+                      f"Location, Rotation and Scale), and hang it on "
+                      + (f"the joint '{holder}'" if on_joint else f"'{holder}'")
+                      + " again with the parent's own transform kept.")
         return False
 
     def fail(self, message, fix=None):
@@ -324,6 +579,10 @@ class neutralised_animation:
         self._written = {obj.name for obj in objects or ()}
         self._poses = {}
         self._taken = {}
+        #: Every bone of a skeleton with a constraint on it and something hung
+        #: from its bones, where Blender draws it with the animation off but
+        #: the constraints still on - read before the skeleton is put to rest.
+        self.drawn_bones = {}
 
     def __enter__(self):
         from ..packages import module
@@ -332,6 +591,7 @@ class neutralised_animation:
         #: How many tracks the scene would write, read while the animation is
         #: still on - once it is off there is nothing left to count.
         self.animated = anim_io.count_animated_objects(scene, self.objects)
+        self.in_scene = anim_io.count_animated_objects(scene)
         for obj in scene.objects:
             kept = anim_io.take_off_animation(obj)
             if kept is None:
@@ -344,6 +604,7 @@ class neutralised_animation:
                     f"and keeps none of it in its Delta Transform, so the "
                     f"model takes it where it stands at frame "
                     f"{scene.frame_current}.")
+        self._read_drawn_bones(scene)
         for obj in scene.objects:
             if obj.type == "ARMATURE" and not is_posed(obj):
                 self._poses[obj] = obj.data.pose_position
@@ -351,6 +612,32 @@ class neutralised_animation:
         if self._poses or self._taken:
             bpy.context.view_layer.update()
         return self
+
+    def _read_drawn_bones(self, scene):
+        """Keep where Blender draws the bones that a constraint turns.
+
+        A constraint on a bone - the Track To a target link is shown by, most
+        often - turns it in Blender, but the joint is written as it rests, so
+        the skeleton is put to rest for the export and the turn is gone by the
+        time anything is measured. What hangs from such a bone was put in
+        place against the bone as it was drawn, turn and all, so that is kept
+        here first, with the animation already off.
+        """
+        hung_on = {obj.parent for obj in scene.objects
+                   if obj.parent is not None and obj.parent_type == "BONE"}
+        aimed = [obj for obj in hung_on
+                 if obj.type == "ARMATURE" and obj.pose is not None
+                 and any(bone.constraints for bone in obj.pose.bones)]
+        if not aimed:
+            return
+        bpy.context.view_layer.update()
+        for armature in aimed:
+            self.drawn_bones[armature] = {
+                bone.name: bone.matrix.copy() for bone in armature.pose.bones}
+
+    def armatures_taken(self):
+        """The armatures whose animation was taken off for the export."""
+        return {obj for obj in self._taken if obj.type == "ARMATURE"}
 
     def __exit__(self, exc_type, exc, tb):
         from ..packages import module
@@ -376,6 +663,9 @@ def check_4ds(objects, report):
     report.span(0, 100)
     with neutralised_animation(objects, report) as suspended:
         exporter.animated_now = suspended.animated
+        exporter.animated_in_scene = suspended.in_scene
+        exporter.animated_armatures = suspended.armatures_taken()
+        exporter.drawn_bones = suspended.drawn_bones
         return exporter.build()
 
 
@@ -385,6 +675,9 @@ def export_4ds(filepath, objects, report):
     report.span(0, 85)
     with neutralised_animation(objects, report) as suspended:
         exporter.animated_now = suspended.animated
+        exporter.animated_in_scene = suspended.in_scene
+        exporter.animated_armatures = suspended.armatures_taken()
+        exporter.drawn_bones = suspended.drawn_bones
         document = exporter.build()
 
     def on_truncate(context, original, kept):

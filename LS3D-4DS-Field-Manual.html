@@ -381,7 +381,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
 
   <nav class="nav">
     <div class="nav-brand">LS3D 4DS</div>
-    <div class="nav-build">1.1.0 &middot; Blender 5.2+</div>
+    <div class="nav-build">1.2.0 &middot; Blender 5.2+</div>
 
     <h4>Getting started</h4>
     <a href="#install">Installation &amp; preferences</a>
@@ -475,13 +475,8 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
               <td class="name">Texture Folder</td><td class="val dim">empty</td>
               <td class="desc">The game's <code>maps</code> folder. The importer looks here for
               textures and for the color key inside palette BMPs. Without it, models import
-              untextured and you get one warning saying so.</td>
-            </tr>
-            <tr>
-              <td class="name">Always Export the Whole Scene</td><td class="val">on</td>
-              <td class="desc">Ignores the selection when exporting. Exporting only what is
-              selected silently omits everything else, which is rarely what you want for a
-              game model.</td>
+              untextured and you get one warning saying so; a folder set to a path that does not
+              exist gets a warning of its own.</td>
             </tr>
             <tr>
               <td class="name">Show Raw Flag Values</td><td class="val">on</td>
@@ -495,19 +490,12 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
               owns. A bit your file actually has switched on is always shown regardless of this
               setting, so opening a model never hides what it contains.</td>
             </tr>
-            <tr>
-              <td class="name">Auto-fix &gt;2 Bone Influences</td><td class="val">off</td>
-              <td class="desc">On export, reduces any vertex with more than two influences to
-              its two strongest and renormalizes. Off, such a vertex is an error.</td>
-            </tr>
-            <tr>
-              <td class="name">Auto-fix Non-Parent-Child Weights</td><td class="val">off</td>
-              <td class="desc">Resolves a vertex weighted to two unrelated bones by keeping the
-              stronger. Off, it is an error.</td>
-            </tr>
           </tbody>
         </table>
       </div>
+      <p>What to export is chosen in the export dialog itself, with <b>Selected Objects
+      Only</b>. Nothing repairs weights on the way out: the export checks them, and <b>Fix
+      Weights</b> in the <b>4DS Model</b> tab puts them right.</p>
     </section>
 
     <!-- ─────────────────────────────────────────────────── -->
@@ -722,12 +710,21 @@ mbt --open tommy.4ds --gui</code></pre>
       object legitimately called <code>car_lodge</code> is not mistaken for a LOD. A gap in the
       numbering ends the chain and warns, rather than silently renumbering — renumbering would
       change which distance each level switches at.</p>
+      <p>The suffix has to be exact and lower case: <code>name_LOD1</code> is warned about and
+      written as a mesh of its own, drawn on top of its base. A mesh holds ten levels at most,
+      itself and <code>_lod1</code> to <code>_lod9</code>, and the export refuses more. A level
+      goes out with its base: one whose base is not selected, or not in the scene, is refused
+      rather than written as an object of its own. A level that does not stand on its base is
+      brought over onto it, and a level whose place against its base is mirrored has its faces
+      turned to match, so neither is drawn somewhere else, or inside out. A level with no
+      geometry is written as an empty level, so its base shows nothing at that distance, and the
+      export says so.</p>
 
       <div class="callout">
         <span class="label">Switch Distance is shown in meters — the file stores its square</span>
         <p>The engine compares a squared camera distance against the stored value without ever
         taking a square root, so the number in the file is distance&nbsp;&times;&nbsp;distance.
-        Sam's eyes hold <code>0.484</code>, which is 70&nbsp;cm; the zeppelin in the harbour
+        Sam's eyes hold <code>0.484</code>, which is 70&nbsp;cm; the zeppelin in the harbor
         scene holds <code>789823</code>, which is 889&nbsp;m, not 790&nbsp;km. This build shows
         you meters and squares it on the way out. The raw value is available behind
         <b>Show Raw Flag Values</b>.</p>
@@ -749,16 +746,23 @@ mbt --open tommy.4ds --gui</code></pre>
 
       <h3>User properties</h3>
       <p>Free-form text stored on the frame, used by mission scripts. The format allows 255
-      bytes; longer text is clipped on export with a warning. Strings are encoded as
-      Windows-1250.</p>
+      letters, and the export refuses longer text rather than cutting it; the panel says so as
+      soon as the text runs over. Text is stored in the Central European Windows character set, the
+      same as names and texture file names, so a letter it cannot store &mdash; Cyrillic, Greek or
+      Asian, say &mdash; is refused too, rather than written as a question mark.</p>
     <h3>Switch distance</h3>
 
-      <p>Each LOD carries the distance at which the game takes it up.</p>
+      <p>Each level carries the distance it is drawn up to, measured from the camera. The game
+      draws the first level whose distance reaches as far as the camera is, so the mesh itself
+      has the shortest, each coarser level a larger one, and the last level 0, which on the last
+      level alone means any distance. The export warns about a level the game would never show
+      &mdash; one at 0 before the last, or one that reaches no further than a level before it
+      &mdash; and about a last level above 0, beyond which the model is not drawn at all.</p>
 
       <table>
         <thead><tr><th>Setting</th><th>What it does</th></tr></thead>
         <tbody>
-          <tr><td class="name">Switch Distance</td><td class="desc">The distance in meters. This is the one to set.</td></tr>
+          <tr><td class="name">Switch Distance</td><td class="desc">How far from the camera this level is drawn, in meters. The next level takes over beyond it, and on the last level 0 means it is drawn at any distance. This is the one to set.</td></tr>
           <tr><td class="name">LOD Distance (squared)</td><td class="desc">The raw stored value, which is that distance <i>squared</i> &mdash; the game compares it against a squared camera distance and never takes a square root. Shown so a file's own number can be read.</td></tr>
         </tbody>
       </table>
@@ -787,6 +791,12 @@ mbt --open tommy.4ds --gui</code></pre>
         both directions.</li>
         <li><b>Object color</b> fades a copy toward gray while keeping its type's hue.</li>
       </ul>
+
+      <p>An instance repeats the frame it points at exactly, so an object that looks unlike the others
+      sharing its mesh &mdash; through its own modifiers, or materials linked to the object rather
+      than to the mesh &mdash; is written in full, as a frame of its own, and the Instancing block
+      says why. A shared mesh with nothing in it is never written as an
+      instance: each object using it goes out as a frame with no mesh.</p>
 
       <div class="callout engine">
         <span class="label">One limitation worth knowing</span>
@@ -834,7 +844,7 @@ mbt --open tommy.4ds --gui</code></pre>
       <div class="callout engine">
         <span class="label">Environment mapping — axis letters are Blender's</span>
         <p>Each option's tooltip also names the game's own letters, which differ by a Y/Z swap.
-        <b>Reflect XY</b> (Z as the pole) is the upright sphere map, and the usual choice for chrome and glass. The three planar modes project from world position and stay put as the object moves.</p>
+        <b>Reflect XY</b> (Z as the pole) is the upright sphere map, and the usual choice for chrome and glass. The three planar modes project from world position, so the picture stays put as the object moves &mdash; except on a plain Object, which works its place out once, when it is first drawn, and carries the picture with it from then on.</p>
         <p><b>Dummy Frame</b> is real but narrow: it works on <i>billboards only</i>. The picture is pinned across one unit of a dummy&rsquo;s own space &mdash; starting at that dummy&rsquo;s origin, one unit along its local Y and one unit up its local Z &mdash; and the billboard shows whichever part of the picture it is standing over, holding at the edge once it moves outside. Because a billboard turns to face the camera, what it shows changes with the viewing angle. The dummy is a Dummy-type sibling under the billboard&rsquo;s own parent; where there are several, the game takes the last one written. On any other visual type the game is handed no dummy at all and the setting draws nothing of its own.</p>
       </div>
 
@@ -843,27 +853,27 @@ mbt --open tommy.4ds --gui</code></pre>
         <table>
           <thead><tr><th>Name</th><th>What it does</th></tr></thead>
           <tbody>
-            <tr><td class="name">Texture Manager</td><td class="desc">Load through the engine's texture manager. Unused in the original game.</td></tr>
-            <tr><td class="name">Alpha Enable</td><td class="desc">Enable transparency. Without a separate alpha texture the engine looks for a diffuse texture whose name ends in <code>+</code>.</td></tr>
+            <tr><td class="name">Loaded When Seen</td><td class="desc">The texture is loaded in the background when it is first drawn, and let go when the memory is needed. The faces using it then take the first detail level's vertices at every distance, so it suits only a mesh whose other levels share them. Does nothing without a texture. Unused in the original game.</td></tr>
+            <tr><td class="name">Seen Through</td><td class="desc">Where the texture is see-through, enemies can look through a car, door or train, and a lamp's glow and baked light pass through any object. With it off, only the material's Opacity counts for them. Bullets take no notice of it, and what enemies see through in the map itself is settled by the map's collision. It changes nothing in how the surface is drawn: it does not make anything transparent. Older tools, and this add-on before, called it &ldquo;Alpha Enable&rdquo;.</td></tr>
             <tr><td class="name">Disable U Tiling</td><td class="desc">Clamp texture addressing horizontally.</td></tr>
             <tr><td class="name">Disable V Tiling</td><td class="desc">Clamp texture addressing vertically.</td></tr>
             <tr><td class="name">Use Diffuse Texture</td><td class="desc">Off omits the diffuse texture name from the file.</td></tr>
             <tr><td class="name">Use Environment Texture</td><td class="desc">Enables reflection and shine.</td></tr>
             <tr><td class="name">Force Truecolor</td><td class="desc">Always load at full color depth, ignoring the memory-saving setting.</td></tr>
             <tr><td class="name">No Compression</td><td class="desc">Keep the texture uncompressed even when compression is enabled.</td></tr>
-            <tr><td class="name">No Presaved Texture</td><td class="desc">Read the original file instead of the pre-converted cache.</td></tr>
+            <tr><td class="name">Full Size</td><td class="desc">Keep this texture at full size when the game's Low Detail Textures option halves the others. Unused in the original game.</td></tr>
             <tr><td class="name">Diffuse MipMap</td><td class="desc">Mipmaps for the <i>diffuse</i> texture; the
             environment texture gets them either way. On a color-keyed material it also changes how the material is
             drawn: the texture is loaded with a whole alpha channel rather than a single bit and blended, so keyed
             edges soften with distance rather than being cut at every size.</td></tr>
-            <tr><td class="name">Truecolor Texture</td><td class="desc">Load at full color depth rather than through a palette.</td></tr>
-            <tr><td class="name">Anim Alpha</td><td class="desc">Animate the alpha texture. Frames numbered with a 001 suffix.</td></tr>
-            <tr><td class="name">Anim Diffuse</td><td class="desc">Animate the diffuse texture. Frames numbered with a 01 suffix. Decided before the material object exists — the loader builds a different class for it.</td></tr>
-            <tr><td class="name">Tint by Colors</td><td class="desc">Multiplies the surface by the colors in the Material Colors box &mdash; diffuse, ambient and emission. With it off, a textured material ignores them and the texture is drawn untinted. Never used by the game.</td></tr>
+            <tr><td class="name">Alpha in Texture</td><td class="desc">The diffuse texture carries its own transparency: the alpha channel of a 32-bit image, or the top bit of a 16-bit one. An 8-bit or 24-bit image has none to give. Works together with Use Alpha Texture or Color Key, and no separate alpha texture is stored then. Unused in the original game.</td></tr>
+            <tr><td class="name">Anim Alpha</td><td class="desc">Animate the alpha texture along with the diffuse one, its frames numbered the same way. Does nothing without Anim Diffuse.</td></tr>
+            <tr><td class="name">Anim Diffuse</td><td class="desc">Animate the diffuse texture. The two characters before the extension are the counter, from <code>00</code> up: <code>FIRE00.BMP</code>, <code>FIRE01.BMP</code> and on, 100 frames at most.</td></tr>
+            <tr><td class="name">Tint by Colors</td><td class="desc">Tints the texture by the Diffuse and Ambient colors in the Material Colors box. With it off, a texture is drawn untinted. The game settles it for the whole mesh: one material with this on is enough, and the colors are the first material's. Emission is added either way. Unused in the original game.</td></tr>
             <tr><td class="name">Double Sided</td><td class="desc">Disable backface culling.</td></tr>
             <tr><td class="name">Color Key</td><td class="desc">Treat the texture's key color as fully transparent.</td></tr>
-            <tr><td class="name">Use Alpha Texture</td><td class="desc">Uses a second texture for transparency. Color Key, Truecolor Texture and Additive each replace it, so those take priority.</td></tr>
-            <tr><td class="name">Alpha Additive</td><td class="desc">Alpha blending with alpha test. Black becomes fully transparent — fire, glass, light glows.</td></tr>
+            <tr><td class="name">Use Alpha Texture</td><td class="desc">Blends the surface with what is behind it, as see-through as a second texture says. Color Key, Alpha in Texture and Alpha Additive each take that texture's place, and it is then not stored.</td></tr>
+            <tr><td class="name">Alpha Additive</td><td class="desc">Adds the texture to what is behind it, so black becomes invisible — fire, glass, light glows.</td></tr>
           </tbody>
         </table>
       </div>
@@ -932,7 +942,7 @@ mbt --open tommy.4ds --gui</code></pre>
 <tbody>
 <tr><td><span class="name">Flat Lighting</span></td><td class="desc">Lights the object with one even tone instead of shading it across the surface. Good for small props that should not catch highlights as you walk past. This is the switch older tools called &ldquo;No Shading&rdquo; &mdash; the object is still lit, just evenly.</td></tr>
 <tr><td><span class="name">No Mirror</span></td><td class="desc">Keeps the object out of mirror reflections. When the game works out what a mirror can see, anything with this switch is left out. Written as the user property <code>NO_MIRROR</code> in the original models.</td></tr>
-<tr><td><span class="name">Managed LOD</span></td><td class="desc">Picks the level of detail from which textures are loaded rather than from camera distance. Unused in the original game.</td></tr>
+<tr><td><span class="name">Managed LOD</span></td><td class="desc">Picks the level of detail by distance as usual, then moves to one whose texture is already loaded. Only the texture changes with it: the first level's shape is drawn at every distance. Unused in the original game.</td></tr>
 </tbody>
 </table>
 </div>
@@ -947,13 +957,13 @@ mbt --open tommy.4ds --gui</code></pre>
 <thead><tr><th>Setting</th><th>What it does</th></tr></thead>
 <tbody>
 <tr><td><span class="name">Z-Bias</span></td><td class="desc">Draws the object with its depth pulled toward the camera, so wherever its faces lie in the same place as another surface it wins the depth test outright instead of the two fighting over the pixels. A fixed step, applied to every face group of the object: it settles which of two surfaces in the same place is seen, not how far apart they are. Anything lying flat against something else wants it &mdash; a poster, a road marking, a stain, a painted shadow.</td></tr>
-<tr><td><span class="name">Renderable Object</span></td><td class="desc">Marks the visual as one of the engine’s object family — every type except a mirror, lens flares included even though they carry no mesh. With it off the object is left out of every mirror’s reflection and skipped when detail levels are pre-built; ordinary drawing is not affected. The exporter sets it to match the object’s type, so it needs no attention.</td></tr>
+<tr><td><span class="name">Renderable Object</span></td><td class="desc">Marks the visual as one of the game’s ordinary objects — every type except a mirror and a projector, lens flares included even though they carry no mesh. With it off the object is left out of every mirror’s reflection and skipped when detail levels are pre-built; ordinary drawing is not affected. The exporter sets it to match the object’s type, so it needs no attention.</td></tr>
 <tr><td><span class="name">Shadows on Diffuse</span></td><td class="desc">The object receives shadows on its solid surfaces. Off means it takes no shadow at all.</td></tr>
 <tr><td><span class="name">Shadows on Alpha</span></td><td class="desc">Also receives shadows on its see-through parts &mdash; anything using a color key, alpha blending or an alpha texture. Needs <i>Shadows on Diffuse</i> as well.</td></tr>
-<tr><td><span class="name">Projection on Diffuse</span></td><td class="desc">The object receives projected textures &mdash; headlights, bullet holes, projected shadows &mdash; on its solid surfaces.</td></tr>
+<tr><td><span class="name">Projection on Diffuse</span></td><td class="desc">The object receives what projectors paint &mdash; headlights, bullet holes, blood, tire marks &mdash; on its solid surfaces. Shadows have their own two switches.</td></tr>
 <tr><td><span class="name">Projection on Alpha</span></td><td class="desc">Also receives them on its see-through parts. Needs <i>Projection on Diffuse</i> as well.</td></tr>
 <tr><td><span class="name">No Fog</span></td><td class="desc">Keeps full color at any distance instead of fading into the sector’s fog. Useful for skyboxes and anything that should not haze out.</td></tr>
-<tr><td><span class="name">Skip Two-Sided Collision</span></td><td class="desc">Leaves the object out of collision queries tagged two-sided. The game never tags one, so on its own this changes nothing. It is <i>not</i> the setting that makes collision accept back faces &mdash; that is a separate option on the query itself</td></tr>
+<tr><td><span class="name">Optional to Hit</span></td><td class="desc">Leaves the object out of collision tests that skip optional objects. The game makes no such test, so this changes nothing. It was called &ldquo;Skip Two-Sided Collision&rdquo; before, but has nothing to do with which side of a face is hit.</td></tr>
 </tbody>
 </table>
 </div>
@@ -984,14 +994,22 @@ mbt --open tommy.4ds --gui</code></pre>
         For a concave mesh that intersection is smaller than the room, so the dented-in part
         reads as outside and the game picks the wrong sector for fog, reverb and visibility
         while you stand there.</p>
-        <p>Normals must face <b>inward</b>. The add-on warns rather than blocking, because the game itself ships a few sectors that are very slightly off and copes with them fine.</p>
+        <p>Normals must face <b>inward</b>, and a sector whose faces all point outward is refused: nothing would ever be inside it. A sector that is not quite convex is warned about rather than blocked, because the game itself ships a few sectors that are very slightly off and copes with them fine.</p>
       </div>
+
+      <p>Picking <b>Sector</b> in the frame type menu turns a mesh&rsquo;s faces inward for you.
+      Taking it back &mdash; picking another frame type &mdash; turns them outward again, if it was
+      that pick in this session that turned them and no other object still uses the mesh as a
+      sector, and the status bar says so. A mesh that came in from a file facing inward is left
+      as it is.</p>
 
       <h3>Portals</h3>
       <ul>
         <li>A portal is a sector-typed mesh named <code>&lt;sector&gt;_portalN</code>, parented
-        to its sector.</li>
-        <li>Between 3 and <b>8</b> corners. The upper limit is real: the outline is stored in a fixed slot of eight corners, so a ninth does not fit.</li>
+        to its sector. With the name or the parent off it is taken for a sector, and refused as
+        one too small to enclose a room; the message says which is off, and suggests the name
+        for a flat mesh under a sector that looks like a portal.</li>
+        <li>Between 3 and <b>8</b> corners. The upper limit is real: the outline is stored in a fixed slot of eight corners, so a ninth does not fit. A sector holds 255 portals at most.</li>
         <li>The plane is always recomputed from the current geometry on export, so moving or
         reshaping a portal stays correct.</li>
       </ul>
@@ -1009,7 +1027,7 @@ mbt --open tommy.4ds --gui</code></pre>
 
       <p>Two more portal boxes are shown only with <b>Show engine-managed flags</b> on. They are
       the game's own scratch state and nothing you set survives a load. One of them is worth
-      recognising: a fifth of the original portals carry an unused bit that nothing ever reads.
+      recognizing: a fifth of the original portals carry an unused bit that nothing ever reads.
       The add-on keeps it exactly as it found it, so a re-exported scene stays byte-identical.</p>
 
       <p>Sectors, portals and occluders are written as bare hulls &mdash; there are no face
@@ -1067,26 +1085,89 @@ mbt --open tommy.4ds --gui</code></pre>
     <section id="dummies">
       <h2><span class="num">13</span>Dummies &amp; targets</h2>
       <figure class="shot" id="fig-09">
-        <img src="guide-images/09-dummy-box.png" alt="A dummys box with its six drag handles."
+        <img src="guide-images/09-dummy-box.png" alt="A dummy's box with its drag handles."
              onerror="this.closest('figure').classList.add('empty');this.remove();">
-        <figcaption><b>Figure 09</b> A dummy&rsquo;s box with its six drag handles.</figcaption>
+        <figcaption><b>Figure 09</b> A dummy&rsquo;s box with its drag handles.</figcaption>
       </figure>
 
 
 
 
       <p><b>Dummies</b> are cube empties with a name and a bounding box — mount points for
-      wheels and weapons, spawn markers, script anchors. The box is stored explicitly, so
-      resizing the empty changes what is written. The outline is drawn blue, red once the dummy
-      is picked, with six handles to drag its faces and a dot at its middle &mdash; the point the
-      panel&rsquo;s <b>Center</b> numbers move. A box that does not sit on its empty also has a
+      wheels and weapons, spawn markers, script anchors. The outline is drawn blue, red once the
+      dummy is picked, with a dot at its middle. A box that does not sit on its empty also has a
       dashed line from that dot back to the empty, so in a crowded scene it is clear which box
       belongs to which dummy; it follows the viewport&rsquo;s <b>Relationship Lines</b> overlay,
       as Blender&rsquo;s own parent lines do.</p>
 
+      <h3>Sizing a dummy</h3>
+      <p>Nearly every dummy the game ships is the same box, a cube centered on its dummy, and the
+      ones that are long or flat were made so by <b>scaling</b>. The handles do the same. Drag a
+      <b>face</b> and the dummy is scaled so that the face follows the pointer and the one
+      opposite stays; drag the <b>bar on an edge</b> and the two faces that meet there move
+      together. The dummy itself stays in the middle of its box, and the box&rsquo;s own numbers
+      do not change. Whatever hangs from a dummy is scaled with it, in Blender and in the game
+      alike. The handles count every parent&rsquo;s scale, so they sit on the box as it is shown,
+      and the panel&rsquo;s <b>Size</b> line gives the box as it stands in the scene, scale
+      included.</p>
+      <p>That is the <b>Scale</b> choice under <b>Handles</b>, in the dummy&rsquo;s panel and in
+      the <b>Dummy Boxes</b> box of the <b>4DS Model</b> tab. There are three:</p>
+      <table>
+        <thead><tr><th>Handles</th><th>What dragging does</th></tr></thead>
+        <tbody>
+          <tr><td><b>Scale</b></td><td>Scales the dummy. The opposite side stays where it is and
+          the dummy stays in the middle of its box, which is how the game&rsquo;s own dummies are
+          shaped. The default.</td></tr>
+          <tr><td><b>Box Only</b></td><td>Changes the box alone. The dummy stays where it is, so
+          its box can stand off to one side of it.</td></tr>
+          <tr><td><b>Move</b></td><td>Moves the whole dummy, its size unchanged. With snapping,
+          it moves until the side you dragged meets what you point at.</td></tr>
+        </tbody>
+      </table>
+      <table>
+        <thead><tr><th>While dragging</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><b>Ctrl</b></td><td>Turns snapping on or off, against the way the header&rsquo;s
+          magnet is set &mdash; the status bar says so while you drag.</td></tr>
+          <tr><td><b>Shift</b></td><td>Finer: a tenth of the pointer&rsquo;s way, and a tenth of
+          the step.</td></tr>
+          <tr><td><b>Esc</b></td><td>Puts the dummy back as it was.</td></tr>
+        </tbody>
+      </table>
+      <p>Snapping follows the header, as it does for Move: the <b>magnet</b> turns it on, and the
+      menu beside it says which kinds of place count &mdash; <b>Vertex</b>, <b>Edge</b>, <b>Edge
+      Center</b> and <b>Face</b> land the face or the edge on the corners, edges and faces of
+      meshes and of other dummies&rsquo; boxes. Left on its default, <b>Increment</b>, it goes in
+      the viewport grid&rsquo;s steps, the same ones Move takes. What is hidden behind something
+      solid is not offered unless the view shows through, with X-Ray or wireframe. The line above
+      the viewport gives the size, or how far the dummy has moved, and what was landed on. On a
+      dummy that is small on screen the edge bars are left out, so they do not cover the
+      faces&rsquo; handles: zoom in for them.</p>
+      <p>A dummy made from scratch takes its box from the empty&rsquo;s <b>Size</b>. Once the box
+      has numbers of its own, the Size is not written, and an empty drawn at another size than
+      its box is warned about, since Blender then shows two boxes and the plainer one is not the
+      game&rsquo;s.</p>
+
+      <h3>A dummy that is not in the middle of its box</h3>
+      <p>The game takes the dummy&rsquo;s own position for the middle of its volume in several
+      places, so a box standing off to one side can be missed there. Earlier versions of the add-on
+      made such boxes when a face was dragged, and <b>Box Only</b> under Handles makes one on
+      purpose. The panel points one out and offers <b>Center on
+      Box</b>, which moves the dummy to the middle and leaves the box, and everything hanging from
+      the dummy, where they are. It works on every selected dummy at once.</p>
+
       <p><b>Targets</b> are plain-axes empties that hold a list of links to other frames by name,
       including links to individual bones. A link whose destination is not being exported is
-      dropped with a warning naming it, rather than silently producing a dangling reference.</p>
+      dropped with a warning naming it and saying why &mdash; a joint renamed, an object not
+      selected or gone from the scene, or something that is not a frame of its own, such as an
+      armature rather than one of its joints, a level of detail, a shadow piece or a portal
+      &mdash; rather than silently producing a dangling reference. A target links at most 255
+      frames.</p>
+      <p>Blender shows each link turning what it steers. The game does the same for a model it
+      only places, but switches a character's <code>targetN</code> and <code>targetE</code> off
+      when it sets the character up, so a character's neck stays as it rests. A Track To put on
+      by hand, aimed at a target that does not link the object or joint, is warned about: in game
+      it does not turn to follow.</p>
     <h3>What a target holds</h3>
 
       <table>
@@ -1144,7 +1225,7 @@ mbt --open tommy.4ds --gui</code></pre>
       <table>
         <thead><tr><th>Setting</th><th>What it does</th></tr></thead>
         <tbody>
-          <tr><td class="name">Color</td><td class="desc">The light's color. Labelled <b>Fog Color</b> on the fog types.</td></tr>
+          <tr><td class="name">Color</td><td class="desc">The light's color. Labeled <b>Fog Color</b> on the fog types.</td></tr>
           <tr><td class="name">Power</td><td class="desc">Multiplies the color. Not read by the atmosphere types.</td></tr>
           <tr><td class="name">Near Range</td><td class="desc">Full strength up to here. On Fog it is <b>Start %</b>; on the exponential fogs it is <b>Density</b>, used as typed.</td></tr>
           <tr><td class="name">Far Range</td><td class="desc">Faded to nothing by here. On Fog it is <b>Thickest %</b>; the exponential fogs do not read it. The panel warns when Far is nearer than Near, which runs the fade backwards.</td></tr>
@@ -1184,6 +1265,9 @@ mbt --open tommy.4ds --gui</code></pre>
       all. An <b>aim ball</b> can be dragged to point the light, and <b>Aim At Target</b> turns
       it to face the other selected object, or the 3D cursor when the light is all that is
       selected.</p>
+      <p>A selected point or spot light has handles on its two ranges, along the beam, and on a
+      spot two more on the rim of its cones, which widen them. While dragging one, <b>Ctrl</b>
+      goes in the viewport grid&rsquo;s steps and <b>Shift</b> a tenth of the way.</p>
     </section>
 
     <!-- ─────────────────────────────────────────────────── -->
@@ -1206,16 +1290,17 @@ mbt --open tommy.4ds --gui</code></pre>
     <section id="mirrors">
       <h2><span class="num">16</span>Mirrors</h2>
 
-      <p>A mirror is a reflection plane plus a <b>view box</b> — a cube empty named
-      <code>&lt;mirror&gt;_viewbox</code>, parented directly to the mirror, with no children of
-      its own. The exporter checks all of that and names whichever rule is broken.</p>
+      <p>A mirror is a reflection plane plus a <b>view box</b>, the space it is allowed to
+      reflect. The view box is held on the mirror itself, under <i>View Box</i> in its panel, and
+      outlined in the viewport; there is no separate object for it. The export refuses a mirror
+      with no faces, or a view box with no width, height or depth, and names which.</p>
 
       <div class="callout">
-        <span class="label">The view box follows the empty's display size</span>
-        <p>The engine reads the stored matrix's basis vectors as the box's half-extents, and
-        Blender draws a cube empty at scale &times; display size, so the export folds the
-        display size in: resizing the empty either way moves the box. An imported view box
-        arrives with its display size at 1.0, so the numbers in the file are what you see.</p>
+        <span class="label">The view box is a middle point and three axes</span>
+        <p>The file stores the box as its middle and three axes, each running from the middle to
+        the middle of one face, in the mirror&rsquo;s own space, so the box reaches that far
+        either way along it. The panel shows exactly those numbers, and the size the box comes
+        to under them, so what is typed is what is written.</p>
       </div>
 
       <div class="callout">
@@ -1238,7 +1323,7 @@ mbt --open tommy.4ds --gui</code></pre>
         <tbody>
           <tr><td class="name">Color</td><td class="desc">The tint the reflection is drawn through.</td></tr>
           <tr><td class="name">Active Range</td><td class="desc">How far away the mirror still reflects.</td></tr>
-          <tr><td class="name">Center<br>X Axis<br>Z Axis</td><td class="desc">The view box, as a middle point and two axes. Typed here, dragged by the six handles in the viewport, or fitted with <b>Fit View Box</b>.</td></tr>
+          <tr><td class="name">Center<br>X Axis<br>Y Axis<br>Z Axis</td><td class="desc">The view box, as a middle point and three axes. Typed here, dragged by the six handles in the viewport, or fitted with <b>Fit View Box</b>. While dragging, <b>Ctrl</b> goes in the viewport grid&rsquo;s steps and <b>Shift</b> a tenth of the way.</td></tr>
         </tbody>
       </table>
       </section>
@@ -1251,6 +1336,11 @@ mbt --open tommy.4ds --gui</code></pre>
       geometry. It holds an ordered list of <b>elements</b>, each one a material drawn as a
       sprite plus an <b>Axis Offset</b> saying where on the flare it sits. Add, remove and
       reorder them in the Lens Flare panel.</p>
+
+      <p>The sphere is what makes it a flare: an empty drawn as a <b>Sphere</b> is exported as a
+      lens flare, so a light whose Display As is changed to Sphere becomes one. A flare with no
+      elements draws nothing and is refused; set Display As back to <b>Cone</b> for a light, or
+      add its elements. A flare holds 255 elements at most.</p>
 
       <div class="callout engine">
         <span class="label">How many elements you add changes what the flare is</span>
@@ -1322,7 +1412,7 @@ mbt --open tommy.4ds --gui</code></pre>
       <h2><span class="num">18</span>Projectors</h2>
 
       <p class="lead-in">A projector paints a texture onto whatever geometry falls inside its
-      volume &mdash; a headlight on the road, a lamp pool on a wall, a tyre track on the ground.
+      volume &mdash; a headlight on the road, a lamp pool on a wall, a tire track on the ground.
       It carries <b>no mesh of its own</b>: the game works out as it draws which surfaces the
       volume overlaps, maps the texture across it and paints them.</p>
 
@@ -1385,7 +1475,7 @@ mbt --open tommy.4ds --gui</code></pre>
             only brighten and black adds nothing. For light: headlights, lamp pools,
             glows.</td></tr>
             <tr><td class="name">Alpha Blend</td><td class="desc">Draws over the surface, hiding
-            it where the texture is opaque. For marks: tyre tracks, scratches, decals.</td></tr>
+            it where the texture is opaque. For marks: tire tracks, scratches, decals.</td></tr>
           </tbody>
         </table>
       </div>
@@ -1471,8 +1561,19 @@ mbt --open tommy.4ds --gui</code></pre>
 
 
       <p>A file supports <b>one</b> skinned mesh. The mesh's visual type is Single Mesh, or Single
-      Morph if it also carries morph targets. Binding by parenting or by an Armature modifier both
-      work.</p>
+      Morph if it also carries morph targets. It is bound by an <b>Armature</b> modifier whose
+      Object is the armature; parenting alone binds nothing, so a skinned mesh parented to an
+      armature with no modifier is refused, and so is a modifier with no Object, a Vertex Group
+      field naming a group the mesh does not have or one that is a joint&rsquo;s own, and a level of
+      detail bound to another armature than its base. The armature is never parented to its own
+      body. A second Single Mesh or Single Morph is refused: a part that moves with one joint is
+      an Object, or a Morph, hung on that joint with Ctrl+P &rsaquo; Bone, and two characters are
+      two files, each exported with <b>Selected Objects Only</b>. With that option on, the armature
+      has to be selected with its mesh, or its joints are left out and nothing bends.</p>
+      <p>The mesh is read the way its joints are written: at rest, or bent by the pose where the
+      skeleton is posed, with the joints&rsquo; constraints held off and every shape key at nothing,
+      one pinned in the Shape Keys list included, so neither a target link nor a key left showing
+      is baked into its vertices.</p>
 
       <h3>The mesh frame is where the armature stands</h3>
       <p>The skinned mesh's frame holds the mesh's vertices, the joints at the top of the skeleton
@@ -1510,17 +1611,36 @@ mbt --open tommy.4ds --gui</code></pre>
       one: of the game's 322 skinned meshes, 313 are called <b>base</b>, and the other nine are birds
       called <b>Base</b>, dogs called <b>a</b> and three custom characters. The birds and dogs have
       animations of their own, keyed to their own names.</p>
+      <p>A person&rsquo;s joints are looked up by name too, to tell where a shot hits. The export
+      warns about a person missing <code>back1</code>, <code>back3</code>, <code>neck</code>, or
+      the <code>l_</code> and <code>r_</code> thigh, shin, foot, arm, elbow or hand, since a person
+      missing one can crash the game when it is shot at. The <b>Character Skeleton (preset)</b>
+      has them all.</p>
 
       <h3>Weight rules</h3>
       <p>The format allows at most two influences per vertex, and those two must be a direct
-      parent-child pair, with weights totalling 1.0. Each rule is an error naming the object and
-      the vertex, unless the matching auto-fix is enabled in preferences — then it is repaired
-      and summarized as a warning.</p>
+      parent-child pair &mdash; a joint and its parent, or a top joint and the mesh frame &mdash;
+      with weights totaling 1.0. Each rule broken is an error, said once per mesh with how many
+      vertices break it and the first of them. Nothing is repaired on the way out: <b>Fix
+      Weights</b>, in the <b>4DS Model</b> tab, puts all three right on the selected meshes and says
+      what it changed. It asks every mesh before changing any, and refuses while an Armature
+      modifier does not say how the mesh is shared, or while weight sits in a vertex group that
+      names no joint.</p>
+      <p>Weight in such a group is not written, so the vertices holding it do not add up to one,
+      and the export says what the group is: one that names no joint, one naming a joint the
+      skeleton no longer has, one named like the bones of a 3ds Max Biped, or the group an
+      imported character keeps the body&rsquo;s own share in, once the Armature modifier&rsquo;s
+      Vertex Group field no longer names it. Rename it after its joint, merge it into the
+      joint&rsquo;s group with a <b>Vertex Weight Mix</b> modifier, or delete it and press Fix
+      Weights; for the body&rsquo;s own share, set the modifier&rsquo;s Vertex Group to it again,
+      with Invert on.</p>
 
       <h3>Joint scale</h3>
       <p>Joints carry a scale the engine folds into the bind matrices. It is editable in the
       joint panel as a plain value with no visual effect in Blender, and pose-bone scale is
-      locked so the two cannot disagree.</p>
+      locked so the two cannot disagree. A pose scaled anyway is warned about: a pose is
+      written as each joint&rsquo;s place and turn, so the joint goes out at its Joint Scale.
+      Clear it in Pose Mode with Alt+S.</p>
 
       <h3>Joint limit</h3>
       <p>The game gathers at most 64 joints below a skinned mesh, so the exporter refuses more.
@@ -1548,14 +1668,18 @@ mbt --open tommy.4ds --gui</code></pre>
       panel says where a joint's weights come from, and <b>Add Influence Box</b> gives one to a joint
       without. A new joint gets the box the game's own tool gave a new joint, and its bone lands at the
       3D cursor with the armature object left at the world origin.</p>
-      <p>In Pose Mode, the selected joint's box carries handles: six grey ones on its faces to resize
+      <p>In Pose Mode, the selected joint's box carries handles: six gray ones on its faces to resize
       it, three colored arrows to slide it along its own axes, three rings to turn it. Leaving Pose
       Mode lets go of them, though Blender keeps the bone selected. Each kind keeps its own ring on
       screen &mdash; the faces 44 pixels out from the middle of the box, the arrows 80, the rings 116
       &mdash; so a box a few centimeters across does not gather all twelve into one clump, while a box
       big enough on screen keeps its handles on its own faces. A handle standing end-on to the camera,
       and a ring seen edge-on, are taken away until the view moves. <b>Handles</b> in the
-      <b>4DS Model</b> tab narrows them to one kind: All, Resize, Move or Turn. Letting go of any
+      <b>4DS Model</b> tab has a toggle for each kind &mdash; <b>Resize</b>, <b>Move</b> and
+      <b>Turn</b> &mdash; so any of them can be shown together. While dragging, <b>Ctrl</b> goes in
+      the viewport grid&rsquo;s steps, or on a ring in steps of 5 degrees, and <b>Shift</b> a tenth
+      of the way; either counts whether it was pressed before the handle was grabbed or after.
+      Letting go of any
       handle &mdash; here, on a dummy's box, or on a light &mdash; leaves one step for Ctrl+Z to take
       back, and a drag let go where it started leaves none. The joint panel holds the
       same box as a center, a size and a turn, for when an exact figure is what is wanted. The
@@ -1603,10 +1727,15 @@ mbt --open tommy.4ds --gui</code></pre>
       <h3>The armature's own channels stay at rest</h3>
       <p>Where the armature stands is its mesh frame's place, kept in its Delta Transform. Its own
       location, rotation and scale are for the body's movement, and at rest they move nothing; a move,
-      turn or scale left on them is written nowhere, so the export refuses it. Object &#9656; Clear
-      &#9656; Location, Rotation and Scale puts it back. An armature with no skinned mesh stands for no
-      frame, so its Delta Transform has to be at rest as well. An animation loaded onto an armature
-      is set aside while a model is written.</p>
+      turn or scale left on them is written nowhere, so the export refuses it, saying how far it was
+      moved or turned. Object &#9656; Clear &#9656; Location, Rotation and Scale puts it back; to keep
+      it where it is instead, press <b>Set Default Mesh Origin</b>, which clears the move without
+      anything moving on screen. An armature with no skinned mesh stands for no frame: its joints
+      hang straight from what the armature hangs from, so it has to stand right on it, and one that
+      stands off is refused with how far its joints would go out. Object &#9656; Apply &#9656; All
+      Transforms stands it there without moving a joint. Where its mesh is only left out &mdash; not
+      selected, or in a collection outside the scene &mdash; that is a warning instead. An animation
+      loaded onto an armature is set aside while a model is written.</p>
       <p>The <a href="LS3D-4DS-Joint-Viewer.html">joint viewer</a> opens any 4DS file in the
       browser and draws its joints on the model: each joint's influence box, the picked joint's weights
       on its vertices, the skin boxes the game uses for the mesh's bounds, and every value the selected
@@ -1636,6 +1765,16 @@ mbt --open tommy.4ds --gui</code></pre>
       <p>An armature is never among the second kind &mdash; its place is its mesh frame, kept in its
       Delta Transform &mdash; and neither is the empty carrying a movement track, which stands at the
       origin because that is what it is.</p>
+      <p>Where Blender hangs an object in a way a frame cannot, the export writes it where it is
+      shown. An object hung on the armature itself, rather than on one of its joints, hangs from
+      the mesh frame, where the armature stands, as one hung on the skinned mesh does, wherever the
+      mesh object sits. One hung on a level of detail hangs from its base, since a level is no frame of its
+      own. One hung on one vertex or three is written where it is shown, as a frame can hang only
+      from its parent as a whole. A part hung on a joint that a constraint turns in Blender, while
+      the body is drawn resting there, is written where it sits against the body, and the report
+      says so. What cannot be written as it is shown is warned about: an object skewed inside a parent
+      scaled unevenly, placed by a constraint, or sized by a negative number, which turns its faces
+      around in game.</p>
     </section>
 
     <!-- ─────────────────────────────────────────────────── -->
@@ -1651,8 +1790,15 @@ mbt --open tommy.4ds --gui</code></pre>
 
 
       <p>Morph data is organized into <b>groups</b>, each holding an ordered list of targets that
-      map onto shape keys. The first target in a group is its basis, and it must name a shape key
-      that exists on the mesh.</p>
+      map onto shape keys. The first target in a group is its basis. Every target must name a
+      shape key that exists on the mesh: a key renamed in the Shape Keys list drops out of its group
+      that way, and the export refuses it and names the group and the key. Shape keys no group
+      holds are left out of the file, and the report says which. A morph holds 255 groups at most,
+      and a group 255 targets, its basis included.</p>
+
+      <p>Speech moves a character&rsquo;s face through the morph groups of its <code>base</code>,
+      when that is a Single Morph: three groups, each a basis and four targets. A face laid out
+      otherwise is warned about, since a part speech does not find stays still.</p>
 
       <p>The <b>+</b> beside the target list makes a new shape key and adds it, built from the
       mesh as it stands and named the way an import names them: the group&rsquo;s basis first
@@ -1721,15 +1867,28 @@ mbt --open tommy.4ds --gui</code></pre>
         <p>A model claiming animated objects with <b>no <code>.5ds</code> beside it</b> fails
         to load outright, and every <code>scene2.bin</code> entry for it fails with it. The
         model still appears; nothing the mission says about its frames does anything.</p>
+        <p>So a model exported with <b>Selected Objects Only</b> and <b>Write Its Animation</b>,
+        with nothing animated among what is selected, is refused while it still claims animated
+        objects: select the animated objects as well, or turn Write Its Animation off and set
+        <b>Animated Objects</b> to 0 under <i>Model</i>. Should the animation fail to be written
+        after the model was, the report says so in as many words.</p>
       </div>
+
+      <p>The file keeps keys on <b>whole frames</b> only. A key between two frames is written
+      at a whole frame, with what Blender shows there, and keys that land on the same frame
+      become one; the report names the track and the frames. <b>Two keys on one frame</b> are warned about too: the
+      game moves toward the first of them and jumps to the second on that frame, so keep one, and
+      for a jump put the key it jumps from on the frame before.</p>
 
       <h3>Event cues</h3>
 
       <p>Cues are what the game listens for while an animation plays &mdash; a footstep, a
       sound, a script hook. They live on a <b>Dummy called <code>notify</code></b>, which the
       character skeleton preset already builds. <b>Named events</b> carry free text, handed
-      straight to whatever is listening. An <b>even number of cues on one frame</b> makes the
-      game read them one value out of step, and the check says so.</p>
+      straight to whatever is listening. A cue&rsquo;s value is a whole number from 0 to
+      65,535, and one outside that is refused. An <b>even number of cues in one track</b> makes
+      the game read them one value out of step &mdash; it drops the first cue and adds a zero at
+      the end &mdash; and the check says so.</p>
 
       <h3>Movement tracks &mdash; <code>.tck</code></h3>
 
@@ -1738,6 +1897,15 @@ mbt --open tommy.4ds --gui</code></pre>
       the empty, and the travel is what you keyed. One per scene, because a
       <code>.tck</code> holds a single track. The export refuses plainly if the model is not
       under it &mdash; the travel would never reach it.</p>
+
+      <p>The empty&rsquo;s turn is read off whichever channel its rotation mode keys, so Euler
+      keys work as well as quaternion ones, and a fresh movement empty is set to quaternions only
+      while nothing keys its turn. A track holds position and facing and nothing else: an empty
+      that is scaled is warned about, since Blender then draws the character at a size it does not
+      have in game, and one facing for every position is required. A <code>.tck</code> is
+      imported onto what it moves &mdash; a character&rsquo;s armature, or a model&rsquo;s top
+      object &mdash; so import the <code>.4ds</code> (and its <code>.5ds</code>) first; into a
+      scene with neither, the import is refused.</p>
 
       <table>
         <thead><tr><th>Setting</th><th>What it does</th></tr></thead>
@@ -1769,6 +1937,17 @@ mbt --open tommy.4ds --gui</code></pre>
         matched up.</p>
       </div>
 
+      <p>A piece is read as the viewport shows it, modifiers and all, and a face of more than three
+      corners is cut into triangles. Hang it on the frame it casts for &mdash; Ctrl+P &rsaquo;
+      Object with Keep Transform, or Ctrl+P &rsaquo; Bone for a joint &mdash; and it is written
+      where it stands. A piece not hung there is written by its own location, rotation and scale,
+      which the game takes as relative to its frame, and the export says how far off it would
+      cast. Importing a <code>.6ds</code> with <b>Hang On Model Frames</b> ticked, with the model
+      already in the scene, hangs every piece on its frame; a skinned body&rsquo;s piece hangs on
+      its armature. The game casts from the first piece of a name only, so two pieces written under
+      one name are warned about: join them with Object &rsaquo; Join, or rename one. A piece name
+      is held to the same 255 letters and the same character set as a model&rsquo;s.</p>
+
       <p>The <b>Shadow</b> frame type inside a <code>.4ds</code> is a different thing &mdash; a
       frame with no payload of its own. The shadow mesh is the <code>.6ds</code>.</p>
     </section>
@@ -1788,45 +1967,81 @@ mbt --open tommy.4ds --gui</code></pre>
 
 
 
+      <p>Every message names what it is about, and its fix, where it has one, sits on the line
+      under it. The report lists errors first; a fix the message above already gave reads <i>To fix: the same as
+      above</i>. The popup shows the first dozen; the system console has every one.</p>
+
       <h3>Errors — export stops</h3>
       <div class="scroller">
         <table>
           <thead><tr><th>Area</th><th>Condition</th></tr></thead>
           <tbody>
-            <tr><td class="name">Sector</td><td class="desc">Fewer than 4 faces &middot; not closed</td></tr>
-            <tr><td class="name">Occluder</td><td class="desc">Not closed &middot; not convex</td></tr>
-            <tr><td class="name">Portal</td><td class="desc">Fewer than 3 corners &middot; more than 8</td></tr>
-            <tr><td class="name">Mirror</td><td class="desc">No view box &middot; more than one &middot; not an empty &middot; not cube display &middot; not a direct child &middot; has children</td></tr>
-            <tr><td class="name">Armature</td><td class="desc">Moved, turned or scaled as an object &middot; more than one skinned mesh &middot; the mesh's share held in a joint's own vertex group &middot; hung on a joint but moved off it</td></tr>
-            <tr><td class="name">Skinned mesh</td><td class="desc">No geometry &middot; not bound to an armature &middot; no bone weights &middot; shape keys on a Single Mesh &middot; none on a Single Morph</td></tr>
-            <tr><td class="name">Weights</td><td class="desc">More than two influences &middot; unrelated bone pair &middot; total over 1.0 &middot; a two-bone vertex not totalling 1.0</td></tr>
-            <tr><td class="name">Morphs</td><td class="desc">Morph type with no groups &middot; a group whose basis shape key is missing</td></tr>
-            <tr><td class="name">Limits</td><td class="desc">Over 65,535 vertices, before or after UV and normal splitting</td></tr>
+            <tr><td class="name">Sector</td><td class="desc">One to three faces &middot; not closed &middot; faces turned outward &middot; named as a portal but hung wrong, or looking like a portal without the name</td></tr>
+            <tr><td class="name">Occluder</td><td class="desc">Not closed &middot; more than 65,535 faces</td></tr>
+            <tr><td class="name">Portal</td><td class="desc">Fewer than 3 corners &middot; more than 8 &middot; in separate pieces &middot; more than 255 on one sector</td></tr>
+            <tr><td class="name">Mirror</td><td class="desc">No faces &middot; a view box with an axis of no length</td></tr>
+            <tr><td class="name">Lens flare</td><td class="desc">Drawn as a Sphere with no elements &middot; an element with no material &middot; more than 255 elements</td></tr>
+            <tr><td class="name">Projector</td><td class="desc">No material</td></tr>
+            <tr><td class="name">Target</td><td class="desc">More than 255 links</td></tr>
+            <tr><td class="name">Armature</td><td class="desc">Moved, turned or scaled as an object &middot; parented to the mesh it bends &middot; hung on a joint but moved off it &middot; no skinned mesh, and standing off what its joints hang from &middot; not selected while its mesh is &middot; posed while its mesh has morph groups</td></tr>
+            <tr><td class="name">Skinned mesh</td><td class="desc">More than one in a model &middot; no geometry &middot; not bound to an armature, or parented with no Armature modifier &middot; a modifier with no Object, or a Vertex Group field naming a missing group or a joint&rsquo;s own &middot; shape keys on a Single Mesh &middot; more than 64 joints below it</td></tr>
+            <tr><td class="name">Weights</td><td class="desc">More than two influences &middot; two that are not a joint and its parent &middot; a total that is not 1.0 &middot; part of a vertex&rsquo;s weight in a group that names no joint</td></tr>
+            <tr><td class="name">Joints</td><td class="desc">No influence box and no weights painted &middot; nothing painted and a box with an axis of no length</td></tr>
+            <tr><td class="name">Morphs</td><td class="desc">A target, the basis included, naming a shape key the mesh does not have &middot; more than 255 groups, or 255 targets in a group &middot; a level of detail missing shape keys the levels after it have</td></tr>
+            <tr><td class="name">Levels of detail</td><td class="desc">More than ten levels &middot; a level whose base is not selected, or not in the scene</td></tr>
+            <tr><td class="name">Names and text</td><td class="desc">A name, user props or texture file name over 255 letters &middot; letters the Central European Windows character set cannot store</td></tr>
+            <tr><td class="name">Scene</td><td class="desc">An object in a collection excluded from the view layer &middot; one disabled in viewports while it has modifiers &middot; a frame or visual type that cannot be written &middot; nothing selected animated, with Write Its Animation on and the model claiming animated objects</td></tr>
+            <tr><td class="name">Limits</td><td class="desc">Over 65,534 vertices in a mesh, before or after UV and normal splitting &middot; over 65,535 triangles of one material &middot; over 255 materials in a mesh &middot; over 65,535 materials or frames in a model</td></tr>
           </tbody>
         </table>
       </div>
 
       <h3>Warnings — export continues</h3>
       <ul>
-        <li>A sector or occluder that is convex but has its normals the wrong way round.</li>
-        <li>A sector that is not convex, with the room-containment consequence explained.</li>
+        <li>A sector or an occluder that is not convex, with what that does in game explained, and
+        an occluder whose faces are turned inward.</li>
+        <li>A sector with no faces at all, which the game ships and which does nothing.</li>
         <li>A material with a texture assigned but the matching flag off, so the name would not
-        be written.</li>
-        <li>A gap in a LOD chain, and LOD levels that exist but are not exported.</li>
-        <li>Target links dropped because the destination is not being exported.</li>
-        <li>User properties clipped to 255 bytes.</li>
-        <li>Auto-fix summaries when a weight repair ran.</li>
+        be written; a texture packed in the <code>.blend</code>, never saved, outside the texture
+        folder, sharing its name with another image, or changed since the game saved a converted
+        copy of it; a picture shown only through Blender&rsquo;s nodes.</li>
+        <li>A gap in a LOD chain, or a level named in capitals: either goes out as a mesh of its
+        own, drawn over its base. Switch distances under which a level is never shown.</li>
+        <li>Target links dropped, with why; a Track To made by hand that no target link stands
+        for.</li>
+        <li>A hidden object, which is written anyway; a curve, text or other object a model has
+        no place for, left out; a collection instance not made real.</li>
+        <li>An object placed by a constraint, skewed inside an unevenly scaled parent, or sized by
+        a negative number.</li>
         <li>A Single Mesh or Single Morph not called <b>base</b>, which the game's character
-        animations will not move.</li>
+        animations will not move, and a <code>base</code> missing a joint the game looks up by
+        name.</li>
         <li>A character whose mesh frame sits more than 10 cm from Tommy's, at hip height, which every
         animation would carry the body off by.</li>
+        <li>A pose with a scale on a joint, and a part hung on the body mesh rather than on a
+        joint.</li>
+        <li>Shape keys on a type that holds none, written in the basis shape; shape keys no group
+        holds; a speaking face laid out otherwise than speech expects.</li>
+        <li>A dummy whose empty is drawn at another size than its box.</li>
+        <li>What a mesh loses on the way out: faces past its last material slot, vertices and
+        edges that belong to no face, a modifier on for renders only, every UV map but the
+        active one, and a texture with no UV map under it.</li>
+        <li>Two switched-on objects with the same faces in the same place, drawn differently; two
+        frames that would go out under one name; a name still ending in the <code>.001</code>
+        Blender adds.</li>
       </ul>
 
       <h3>On import</h3>
-      <p>Import warnings describe repairs made to damaged data: faces referring to vertices
-      outside the mesh, skin data covering a different vertex count than the mesh, textures that
-      could not be opened, and bones Blender renamed. A face whose corners meet is not damage and
-      is kept, the way <i>Faces whose corners meet</i> describes.</p>
+      <p>A file that cannot be read is said so in words: one that is empty, one that is another
+      kind of file, one that ends before it should, and one of another version, naming the game it
+      was made for where that is known; each fix says what to do. A texture folder set to a path that does not exist is warned
+      about, and models then come in untextured. A body that hangs from a frame in the file
+      while its armature comes in hung on nothing, and joints that hang from a frame that is not a
+      joint, are warned about too, each with what to do before exporting. Import warnings describe repairs made to damaged
+      data: faces referring to vertices outside the mesh, skin data covering a different vertex
+      count than the mesh, textures that could not be opened, and bones Blender renamed. A face
+      whose corners meet is not damage and is kept, the way <i>Faces whose corners meet</i>
+      describes.</p>
     </section>
 
     <!-- ─────────────────────────────────────────────────── -->
@@ -1867,7 +2082,7 @@ mbt --open tommy.4ds --gui</code></pre>
         <thead><tr><th>Button</th><th>What it does</th></tr></thead>
         <tbody>
           <tr><td class="name">Check 4DS Scene</td><td class="desc">Run every export check on the scene without writing a file.</td></tr>
-          <tr><td class="name">Check 5DS Animation</td><td class="desc">Check the scene's animation against what a 5DS can hold, without writing.</td></tr>
+          <tr><td class="name">Check 5DS Animation</td><td class="desc">Check the scene's animation against what a 5DS can hold, without writing. The movement track is checked with it, the way the export checks it.</td></tr>
           <tr><td class="name">4DS Result</td><td class="desc">Summary of the last 4DS import or export.</td></tr>
         </tbody>
       </table>
@@ -1877,14 +2092,14 @@ mbt --open tommy.4ds --gui</code></pre>
       <table>
         <thead><tr><th>Button</th><th>What it does</th></tr></thead>
         <tbody>
-          <tr><td class="name">Set Default Mesh Origin</td><td class="desc">Stand the character's armature at the default mesh origin: hip height, the point the game's animations move and turn the body about, found from the character's own skeleton. One already standing there, within 10 cm as the game's own characters do, is left where it is. The bones, the mesh and everything hung on them stay where they are.</td></tr>
+          <tr><td class="name">Set Default Mesh Origin</td><td class="desc">Stand the character's armature at the default mesh origin: hip height, the point the game's animations move and turn the body about, found from the character's own skeleton. One already standing there, within 10 cm as the game's own characters do, is left where it is. The bones, the mesh and everything hung on them stay where they are. Pressed on an armature moved as an object, it clears that move without anything moving on screen.</td></tr>
           <tr><td class="name">Set Rest From Pose</td><td class="desc">Make the pose the skeleton: every joint moved in Pose Mode becomes where that joint rests. A skeleton fitted to a character by posing it has to be told so before the mesh is weighted - until it is, the weights pull the mesh by the distance from each joint's resting place to where it was posed, and the influence boxes sit at the resting places rather than at the joints. Changes nothing a file keeps: a posed skeleton is already written as it is posed.</td></tr>
           <tr><td class="name">Add Influence Box</td><td class="desc">Give the active joint an influence box: the box its skin weights are made from when it has none painted.</td></tr>
           <tr><td class="name">Fit Influence Box</td><td class="desc">Fit the active joint's box to where it bends: on the joint, aimed at the joint below it, as wide as the mesh around it.</td></tr>
           <tr><td class="name">Add Missing Influence Boxes</td><td class="desc">Give every joint of the active armature that has no influence box the default one.</td></tr>
           <tr><td class="name">Remove Influence Box</td><td class="desc">Take the active joint's influence box away, leaving its weights to what is painted.</td></tr>
           <tr><td class="name">Make Weights From Boxes</td><td class="desc">Paint the weights the influence boxes would make, so they can be seen and changed.</td></tr>
-          <tr><td class="name">Fix Weights</td><td class="desc">Put the selected meshes' weights under the three rules the game plays them by: at most two influences on a vertex, those two a joint and its own parent, and the two totalling one. Done in that order, because each step changes what the next has to work with. The joints keep what is painted on them and the mesh frame's share becomes whatever they leave; only where the joints alone come to more than one are they brought down.</td></tr>
+          <tr><td class="name">Fix Weights</td><td class="desc">Put the selected meshes' weights under the three rules the game plays them by: at most two influences on a vertex, those two a joint and its own parent, and the two totaling one. Done in that order, because each step changes what the next has to work with. The joints keep what is painted on them and the mesh frame's share becomes whatever they leave; only where the joints alone come to more than one are they brought down. Refuses while the Armature modifier does not say how the mesh is shared, or while weight sits in a vertex group that names no joint.</td></tr>
           <tr><td class="name">Clear All Weights</td><td class="desc">Take every weight off the selected meshes, so their joints are weighted from the influence boxes. The vertex groups stay, emptied, and so does the order that numbers the joints; a morph region's vertex group is not a weight and is left as it is.</td></tr>
         </tbody>
       </table>
@@ -1946,6 +2161,7 @@ mbt --open tommy.4ds --gui</code></pre>
       <table>
         <thead><tr><th>Button</th><th>What it does</th></tr></thead>
         <tbody>
+          <tr><td class="name">Center on Box</td><td class="desc">Move each selected dummy to the middle of its own box. The box, and whatever hangs from the dummy, stay where they are.</td></tr>
           <tr><td class="name">Fit View Box</td><td class="desc">Set the active mirror's view box to a cube in front of its surface.</td></tr>
           <tr><td class="name">Fit Size To Texture</td><td class="desc">Set how wide the projector's volume is from the proportions of one of its material's pictures, so the picture is painted without being stretched. The volume keeps the height it has and the width follows from it; the reach along the projection axis is left alone. Only the frame's own scale is set, the way dragging it would be.</td></tr>
           <tr><td class="name">Aim At Target</td><td class="desc">Turn the light to face the other selected object, or the 3D cursor when the light is all that is selected.</td></tr>
@@ -2017,7 +2233,7 @@ mbt --open tommy.4ds --gui</code></pre>
             <tr><td class="name">06</td><td class="desc"><code>guide-images/06-lod-list.png</code></td><td class="desc">Import a model that has LODs (most buildings do), select it, and show the LOD list in the 4DS Object panel with the distances in meters.</td></tr>
             <tr><td class="name">07</td><td class="desc"><code>guide-images/07-material-panel.png</code></td><td class="desc">Select a color-keyed material (znpompeii is one) and show the material panel with the diffuse, alpha and environment boxes and the Draws as line.</td></tr>
             <tr><td class="name">08</td><td class="desc"><code>guide-images/08-sector-portal.png</code></td><td class="desc">A mission scene, one sector and its portal selected, seen from inside the room so both outlines read.</td></tr>
-            <tr><td class="name">09</td><td class="desc"><code>guide-images/09-dummy-box.png</code></td><td class="desc">Select a dummy empty in the viewport so the handles appear; include the dot at the box&rsquo;s middle and the dashed line to its empty, with the box off-center.</td></tr>
+            <tr><td class="name">09</td><td class="desc"><code>guide-images/09-dummy-box.png</code></td><td class="desc">Select a dummy empty in the viewport so the handles appear; include the handles on its faces and the bars on its edges, close enough for all of them to show.</td></tr>
             <tr><td class="name">10</td><td class="desc"><code>guide-images/10-joint-boxes.png</code></td><td class="desc">A character in Pose Mode with one joint selected, Influence Boxes on. Get the arrows, the rings and the six face handles in frame, and a box sitting off its joint so its dashed line shows.</td></tr>
             <tr><td class="name">11</td><td class="desc"><code>guide-images/11-model-tab.png</code></td><td class="desc">Sidebar &rsaquo; 4DS Model with a character in the scene, so the joint count, the two box switches and the three buttons all show.</td></tr>
             <tr><td class="name">12</td><td class="desc"><code>guide-images/12-weights.png</code></td><td class="desc">After Make Weights From Boxes, enter Weight Paint on the character and pick a thigh or a shoulder, where the blend zone is easy to see.</td></tr>

@@ -602,6 +602,21 @@ def _register_scene_properties():
                          f"easier to hit"),
             update=_show_influence_boxes))
 
+    setattr(bpy.types.Scene, C.DUMMY_DRAG_PROP, EnumProperty(
+        name="Handles", default=C.DRAG_SCALE,
+        description="What dragging a handle of a dummy's box changes",
+        items=((C.DRAG_SCALE, "Scale",
+                "Scale the dummy. The opposite side stays where it is and the "
+                "dummy stays in the middle of its box, which is how the "
+                "game's own dummies are shaped"),
+               (C.DRAG_BOX, "Box Only",
+                "Change the box alone. The dummy stays where it is, so its box "
+                "can stand off to one side of it"),
+               (C.DRAG_MOVE, "Move",
+                "Move the whole dummy, its size unchanged. With snapping, it "
+                "moves until the side you dragged meets what you point at")),
+        update=_viewport_changed))
+
     setattr(bpy.types.Scene, C.PROJECT_TEXTURES_PROP, BoolProperty(
         name="Project Textures", default=True,
         description="Paint each projector's texture onto the surfaces its "
@@ -618,6 +633,36 @@ def _register_scene_properties():
     )
 
 
+#: The meshes picking Sector turned inward in this session, by their session
+#: id, so taking Sector back can turn them out again. Kept for the session
+#: only and never in the file: it is what this session's own click did, and a
+#: mesh opened inward from a file is left as it is.
+_turned_for_sector = set()
+
+
+def _say_in_status_bar(context, text, seconds=6.0):
+    """Show *text* along the bottom of the window for a few seconds.
+
+    A property's update has no operator to report through, so the status bar
+    is set by hand and cleared again after *seconds*. Printed to the console
+    as well, which is all a run without a window gets.
+    """
+    print(f"{module('common.report').console_prefix('4DS')} {text}")
+    workspace = getattr(context, "workspace", None)
+    if workspace is None or bpy.app.background:
+        return
+    workspace.status_text_set(text)
+
+    def _clear():
+        try:
+            workspace.status_text_set(None)
+        except ReferenceError:
+            pass                    # the workspace went away meanwhile
+        return None
+
+    bpy.app.timers.register(_clear, first_interval=seconds)
+
+
 def _register_frame_properties():
     obj = bpy.types.Object
     update_viewport_display = module("4ds.viewport").update_viewport_display
@@ -628,10 +673,26 @@ def _register_frame_properties():
         # Blender primitive arrives with its normals pointing out - which would
         # leave the room reading as empty. Flip once, here, rather than making
         # everyone fix it by hand after the export refuses.
+        validation = module("4ds.validation")
+        mesh = self.data if self.type == "MESH" else None
         if _int_prop_value(self, "ls3d_frame_type") == C.FRAME_SECTOR:
-            face_sector_normals_inward = module(
-                "4ds.validation").face_sector_normals_inward
-            face_sector_normals_inward(self)
+            if validation.face_sector_normals_inward(self):
+                _turned_for_sector.add(mesh.session_uid)
+        elif mesh is not None and mesh.session_uid in _turned_for_sector:
+            # Sector picked by mistake and then taken back: the mesh goes back
+            # the way it was, or every face of it would stay turned in and the
+            # game would show its inside. Only a mesh that flip turned, and
+            # one no other object still uses as a sector.
+            _turned_for_sector.discard(mesh.session_uid)
+            still_sector = any(
+                other is not self and other.data is mesh
+                and _int_prop_value(other, "ls3d_frame_type") == C.FRAME_SECTOR
+                for other in bpy.data.objects)
+            if not still_sector and validation.face_normals_outward(self):
+                _say_in_status_bar(
+                    context, f"The faces of '{self.name}' were turned back "
+                             f"outward, as they were before it was set to "
+                             f"Sector.")
         update_viewport_display(self)
         # A sector-typed mesh is a portal by virtue of the sector it hangs
         # off, so this object's own type decides what its children are too.
@@ -685,12 +746,13 @@ def _register_frame_properties():
 
     obj.ls3d_lod_distance_m = FloatProperty(
         name="Switch Distance", default=0.0, min=0.0, unit="LENGTH",
-        description="How far the camera can get before the engine switches to "
-                    "this level of detail",
+        description="How far from the camera this level is drawn. The next "
+                    "level takes over beyond it, and on the last level 0 "
+                    "means it is drawn at any distance",
         get=_lod_meters_get, set=_lod_meters_set)
     obj.ls3d_user_props = StringProperty(
         name="User Props",
-        description="Free-form text stored on the frame (255 bytes max)")
+        description="Free-form text stored on the frame, up to 255 letters")
     # The box is stored in the same axes as the frame's own transform and its
     # geometry - the pipe in 'xv trubka2.4ds' has a dummy box of
     # (0.211, 3.697, 0.211) and a mesh whose vertices span exactly the same
@@ -749,8 +811,10 @@ def _register_frame_properties():
         "Averages vertex lighting into one value across the whole object")
     obj.rf1_managed_lod = flag_bool(
         "render_flags", C.RF_MANAGED_LOD, "Managed LOD",
-        "Picks the LOD from texture residency instead of camera distance. "
-        "Unused in the original game")
+        "Picks the level of detail by distance as usual, then moves to one "
+        "whose texture is already loaded. Only the texture changes with it: "
+        "the first level's shape is drawn at every distance. Unused in the "
+        "original game")
     obj.rf1_no_mirror = flag_bool(
         "render_flags", C.RF_NO_MIRROR, "No Mirror",
         "Leaves the object out of mirror reflections. The game gathers what a "
@@ -780,18 +844,18 @@ def _register_frame_properties():
         "alpha-tested, or an alpha below 1. Needs Shadows on Diffuse")
     obj.rf2_is_mesh_object = flag_bool(
         "render_flags2", C.LF_IS_MESH_OBJECT, "Renderable Object",
-        "Marks the visual as one of the engine's object family - everything "
-        "but a mirror. Off leaves it out of mirror reflections and out of "
-        "pre-built detail levels. Set by the export to match the type")
+        "Marks the visual as one of the object family - every type but a "
+        "mirror and a projector. Off leaves it out of mirror reflections and "
+        "out of pre-built detail levels. Set by the export to match the type")
     obj.rf2_no_twosided_collision = flag_bool(
-        "render_flags2", C.LF_NO_TWOSIDED_COLLISION, "Skip Two-Sided Collision",
-        "Leaves the object out of collision queries tagged two-sided. The "
-        "game never tags one, so this changes nothing. Unused in the "
-        "original game")
+        "render_flags2", C.LF_NO_TWOSIDED_COLLISION, "Optional to Hit",
+        "Leaves the object out of collision tests that skip optional "
+        "objects. The game makes no such test, so this changes nothing. "
+        "Unused in the original game")
     obj.rf2_projection_diffuse = flag_bool(
         "render_flags2", C.LF_PROJECTION_DIFFUSE, "Projection on Diffuse",
-        "Receive projected textures - headlights, bullet holes, projected "
-        "shadows - on solid faces")
+        "Receive what projectors paint - headlights, bullet holes, blood, "
+        "tire marks - on solid faces. Shadows have their own switches")
     obj.rf2_projection_alpha = flag_bool(
         "render_flags2", C.LF_PROJECTION_ALPHA, "Projection on Alpha",
         "Projections land on see-through faces as well: color-keyed, "
@@ -1108,7 +1172,7 @@ def _register_special_object_properties():
         name="Add Target", default="",
         description="Object name, or 'armature:bone' for a joint link")
 
-    # ── Dummy box faces ───────────────────────────────────────────────────
+    # ── A mirror's view box faces ─────────────────────────────────────────
     # One float per face, computed from the box rather than kept beside it, the
     # same way every flag checkbox in this addon is a view onto its flag word.
     # They exist so the box handles can hand Blender a real property to drag:
@@ -1116,25 +1180,9 @@ def _register_special_object_properties():
     # get/set handlers instead is read differently while a drag is running.
     gizmo_dummy = module("4ds.gizmo_dummy")
 
-    def face_property(index):
-        # Closed over by a factory, not by a default argument: Blender reads a
-        # callback's signature and turns down a getter that takes more than the
-        # one parameter it means to pass.
-        def getter(self):
-            return gizmo_dummy.face_offset(self, index)
-
-        def setter(self, value):
-            gizmo_dummy.set_face_offset(self, index, value)
-
-        return FloatProperty(
-            name="Face", unit="LENGTH", get=getter, set=setter,
-            description="How far one face of a dummy's box sits from the "
-                        "object's origin. Computed from the box, not stored "
-                        "beside it")
-
-    for index in range(len(gizmo_dummy.FACES)):
-        setattr(obj, gizmo_dummy.FACE_PROPERTIES[index], face_property(index))
-
+    # Closed over by a factory, not by a default argument: Blender reads a
+    # callback's signature and turns down a getter that takes more than the one
+    # parameter it means to pass.
     def mirror_face_property(index):
         def getter(self):
             return gizmo_dummy.mirror_face_offset(self, index)
@@ -1211,16 +1259,17 @@ def _register_material_properties():
         name="Ambient", subtype="COLOR", min=0.0, max=1.0,
         default=(0.5, 0.5, 0.5), update=resync,
         description="Tints the light the surface picks up from its "
-                    "surroundings, on a material with no texture, the same way "
+                    "surroundings, the same way and in the same two cases as "
                     "Diffuse tints the light falling on it. Blender lights its "
                     "own way, so the preview does not show it")
     mat.ls3d_diffuse_color = FloatVectorProperty(
         name="Diffuse", subtype="COLOR", min=0.0, max=1.0,
         default=(1.0, 1.0, 1.0), update=resync,
-        description="The color the game lights the surface in, on a material "
-                    "with no texture - a texture replaces it outright, unless "
-                    "Tint by Colors is on. The preview paints with "
-                    "it in the same two cases")
+        description="The color the game lights the surface in, on a mesh with "
+                    "no texture - a texture replaces it outright, unless "
+                    "Tint by Colors is on. The game takes it from the mesh's "
+                    "first material for the whole mesh; the preview paints "
+                    "each material with its own")
     mat.ls3d_emission_color = FloatVectorProperty(
         name="Emission", subtype="COLOR", min=0.0, max=1.0,
         default=(0.0, 0.0, 0.0), update=resync,
@@ -1332,15 +1381,23 @@ def _register_material_properties():
         "ls3d_material_flags", C.MTL_ENV_UV_MASK, C.MTL_ENV_UV_SHIFT,
         C.ENV_UV_ITEMS, "Env Mapping Mode",
         "How environment texture coordinates are generated. Reflect modes "
-        "follow the camera; planar modes are locked to world space. Axis "
-        "letters are Blender's - each option also names the game's own")
+        "follow the camera. Planar modes lay the picture over the world, so "
+        "it stays put as the object moves - except on a plain Object, which "
+        "works its place out once, when it is first drawn, and carries the "
+        "picture with it from then on. Axis letters are Blender's - each "
+        "option also names the game's own")
 
     for bit, attr, label, desc in (
-        (C.MTL_TEXTURE_MANAGER, "ls3d_flag_texture_manager", "Texture Manager",
-         "Load through the engine's texture manager. Unused in the original "
-         "game"),
-        (C.MTL_ALPHA_ENABLE, "ls3d_flag_alpha_enable", "Alpha Enable",
-         "Keeps the texture's pixels in memory after it is loaded. It does "
+        (C.MTL_TEXTURE_MANAGER, "ls3d_flag_texture_manager", "Loaded When Seen",
+         "The texture is loaded in the background when it is first drawn, and "
+         "let go when the memory is needed. Its faces then use the first "
+         "detail level's vertices at every distance, so it suits only a mesh "
+         "whose other levels share them. Does nothing without a texture. "
+         "Unused in the original game"),
+        (C.MTL_ALPHA_ENABLE, "ls3d_flag_alpha_enable", "Seen Through",
+         "Where the texture is see-through, enemies can look through a car, "
+         "door or train, and a lamp's glow and baked light pass through any "
+         "object. Off, only the material's Opacity counts for them. It does "
          "not make a surface transparent, and the preview does not change "
          "with it"),
         (C.MTL_DISABLE_U_TILING, "ls3d_flag_disable_u_tiling", "Disable U Tiling",
@@ -1361,12 +1418,15 @@ def _register_material_properties():
         (C.MTL_NO_COMPRESSION, "ls3d_flag_no_compression", "No Compression",
          "Keep the texture uncompressed even when texture compression is "
          "enabled"),
-        (C.MTL_NO_CACHED_TEXTURE, "ls3d_flag_no_cached_texture", "No Presaved Texture",
-         "Read the original texture file instead of the pre-converted "
-         "cache"),
-        (C.MTL_ALPHA_IN_TEX, "ls3d_flag_alpha_in_tex", "Truecolor Texture",
-         "Load the texture at full color depth instead of through a "
-         "palette"),
+        (C.MTL_NO_CACHED_TEXTURE, "ls3d_flag_no_cached_texture", "Full Size",
+         "Keep this texture at full size when the game's Low Detail "
+         "Textures option halves the others. Unused in the original game"),
+        (C.MTL_ALPHA_IN_TEX, "ls3d_flag_alpha_in_tex", "Alpha in Texture",
+         "The diffuse texture carries its own transparency: the alpha channel "
+         "of a 32-bit image, or the top bit of a 16-bit one. An 8-bit or "
+         "24-bit image has none to give. Works together with Use Alpha "
+         "Texture or Color Key, and the separate alpha texture is then not "
+         "exported. Unused in the original game"),
         (C.MTL_ALPHA_ANIMATED, "ls3d_flag_alpha_animated", "Anim Alpha",
          "Steps the alpha texture through its own frames, numbered like the "
          "diffuse one. Does nothing without Anim Diffuse"),
@@ -1376,9 +1436,11 @@ def _register_material_properties():
          "here is frame 00 and 100 frames is the ceiling"),
         (C.MTL_DIFFUSE_COLORED, "ls3d_flag_diffuse_colored",
          "Tint by Colors",
-         "Multiplies the surface by the colors in the Material Colors box - "
-         "diffuse, ambient and emission. Off, a textured material ignores "
-         "them and the texture is drawn untinted"),
+         "Tints the texture by the Diffuse and Ambient colors in the Material "
+         "Colors box. Off, a texture is drawn untinted. The game settles it "
+         "for the whole mesh: one material with this on is enough, and the "
+         "colors are the first material's. Emission is added either way. "
+         "Unused in the original game"),
         (C.MTL_DIFFUSE_DOUBLESIDED, "ls3d_flag_diffuse_doublesided", "Double Sided",
          "Disable backface culling"),
         (C.MTL_ALPHA_COLORKEY, "ls3d_flag_alpha_colorkey", "Color Key",
@@ -1387,7 +1449,10 @@ def _register_material_properties():
          "change it. A texture with no palette keys on pixels with no blue "
          "instead"),
         (C.MTL_ALPHATEX, "ls3d_flag_alphatex", "Use Alpha Texture",
-         "Use a separate alpha texture. Requires Alpha Enable"),
+         "Blends the surface with what is behind it, as see-through as a "
+         "separate alpha texture says. Color Key, Alpha Additive and Alpha in "
+         "Texture each take that texture's place, and it is then not "
+         "exported"),
         (C.MTL_ALPHA_ADDITIVE, "ls3d_flag_alpha_additive", "Alpha Additive",
          "Adds the texture to what is behind it (source alpha plus "
          "destination), so black turns invisible. Suits fire, glass and "
@@ -1481,7 +1546,7 @@ _OWNED = {
                       C.SOLID_LIGHTS_PROP,
                       C.SOLID_SECTORS_PROP, C.SOLID_PORTALS_PROP,
                       C.SECTORS_IN_FRONT_PROP, C.PORTALS_IN_FRONT_PROP,
-                      C.DUMMY_BOXES_IN_FRONT_PROP,
+                      C.DUMMY_BOXES_IN_FRONT_PROP, C.DUMMY_DRAG_PROP,
                       C.INFLUENCE_RESIZE_HANDLES_PROP,
                       C.INFLUENCE_MOVE_HANDLES_PROP,
                       C.INFLUENCE_TURN_HANDLES_PROP,
@@ -1521,7 +1586,6 @@ _OWNED = {
         "ls3d_projector_blend", "ls3d_projector_orthogonal",
         "ls3d_projector_material", "ls3d_show_projector_material",
         "ls3d_projector_shape",
-        *(f"ls3d_dummy_face_{i}" for i in range(6)),
         *(f"ls3d_box_face_{i}" for i in range(6)),
         *(f"ls3d_box_move_{i}" for i in range(3)),
         "ls3d_glows", "ls3d_glows_index", "ls3d_show_glow_material",
@@ -1639,6 +1703,8 @@ def _register_motion_properties():
         """
         if not getattr(self, "ls3d_is_motion_track", False):
             return
+        # The rotation mode is left as it is: the export reads the turning in
+        # whichever mode the empty keys it.
         scene = getattr(context, "scene", None)
         for other in (scene.objects if scene is not None
                       else bpy.data.objects):

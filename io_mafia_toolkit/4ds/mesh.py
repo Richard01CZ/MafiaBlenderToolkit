@@ -214,6 +214,54 @@ def build_lod(obj, mesh, distance, material_index_of, joint_map=None,
     return lod, buffer.mapping, skin_lod
 
 
+def split_causes(mesh):
+    """Where the vertices :func:`build_lod` writes for *mesh* come from.
+
+    Returns ``(own, flat, sharp, seams)``: how many of the mesh's own vertices
+    its faces use, and how many copies of them flat-shaded faces, sharp edges
+    and UV seams add. A vertex gets a copy for every different normal or UV
+    its corners have, matched as build_lod matches them. A copy that differs
+    in normal counts against flat shading when a face at that vertex is flat,
+    and against sharp edges otherwise; one that differs only in UV counts
+    against seams.
+    """
+    mesh.calc_loop_triangles()
+    uv_layer = mesh.uv_layers.active
+    twins = repeated_vertices(mesh)
+    corners = {}                # vertex -> [(normal, uv)]
+    normals = {}                # vertex -> [normal]
+    flat_at = set()
+    polygons = mesh.polygons
+    for tri in mesh.loop_triangles:
+        flat = not polygons[tri.polygon_index].use_smooth
+        for loop_index in tri.loops:
+            loop = mesh.loops[loop_index]
+            vertex = twins.get(loop.vertex_index, loop.vertex_index)
+            if flat:
+                flat_at.add(vertex)
+            normal = tuple(loop.normal)
+            uv = uv_layer.data[loop_index].uv if uv_layer else (0.0, 0.0)
+            uv = (uv[0], uv[1])
+            found = corners.setdefault(vertex, [])
+            if not any(_close(known_normal, normal, NORMAL_TOLERANCE)
+                       and _close(known_uv, uv, UV_TOLERANCE)
+                       for known_normal, known_uv in found):
+                found.append((normal, uv))
+            seen = normals.setdefault(vertex, [])
+            if not any(_close(known, normal, NORMAL_TOLERANCE)
+                       for known in seen):
+                seen.append(normal)
+    flat = sharp = seams = 0
+    for vertex, found in corners.items():
+        by_normal = len(normals[vertex]) - 1
+        if vertex in flat_at:
+            flat += by_normal
+        else:
+            sharp += by_normal
+        seams += max(0, len(found) - 1 - by_normal)
+    return len(corners), flat, sharp, seams
+
+
 def _reorder(buffer, order, twins):
     """Rebuild a buffer in *order*, keeping the source mapping consistent."""
     result = VertexBuffer()

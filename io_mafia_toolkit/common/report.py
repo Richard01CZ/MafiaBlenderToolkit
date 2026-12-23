@@ -36,7 +36,8 @@ class Report:
         #: Which format this run is about - "4DS", "5DS", "TCK" - or None for
         #: anything that spans them.
         self.fmt = fmt
-        self.entries = []       # list of (level, message)
+        #: ``(level, message, fix)``, each fix kept with the message it fixes.
+        self.entries = []
         self.fixes = []         # de-duplicated suggested remedies
         self.error_count = 0
         self.warning_count = 0
@@ -146,18 +147,23 @@ class Report:
     def substage(self, message):
         print(f"  > {message}")
 
+    # A fix is printed and shown right under the message it belongs to. Kept
+    # apart in one list of its own, nothing said which message a fix was for,
+    # and a warning's fix read as the cure for the error beside it.
     def warn(self, message, fix=None):
         self.warning_count += 1
-        self.entries.append((WARNING, message))
+        self.entries.append((WARNING, message, fix))
         print(f"{self.prefix} WARNING: {message}")
         if fix:
+            print(f"{self.prefix}   To fix: {fix}")
             self.suggest(fix)
 
     def error(self, message, fix=None):
         self.error_count += 1
-        self.entries.append((ERROR, message))
+        self.entries.append((ERROR, message, fix))
         print(f"{self.prefix} ERROR: {message}")
         if fix:
+            print(f"{self.prefix}   To fix: {fix}")
             self.suggest(fix)
 
     def suggest(self, fix):
@@ -214,27 +220,34 @@ class LS3D_OT_ResultPopup(bpy.types.Operator):
         if not report.error_count and not report.warning_count:
             layout.label(text="No issues found.", icon="CHECKMARK")
 
-        problems = [e for e in report.entries if e[0] in (ERROR, WARNING)]
+        # Errors first: they are what stopped the run, and a dozen warnings
+        # ahead of one used to push it out of the dialog altogether.
+        problems = ([e for e in report.entries if e[0] == ERROR]
+                    + [e for e in report.entries if e[0] == WARNING])
         if problems:
             layout.separator()
-            box = layout.column(align=True)
-            for level, message in problems[:self.MAX_ENTRIES_SHOWN]:
+            shown_fixes = set()
+            for level, message, fix in problems[:self.MAX_ENTRIES_SHOWN]:
+                box = layout.box().column(align=True)
                 icon = "CANCEL" if level == ERROR else "ERROR"
                 for line in _wrap(message, 78):
                     box.label(text=line, icon=icon)
                     icon = "BLANK1"
+                if not fix:
+                    continue
+                if fix in shown_fixes:
+                    box.label(text="To fix: the same as above.",
+                              icon="TOOL_SETTINGS")
+                    continue
+                shown_fixes.add(fix)
+                icon = "TOOL_SETTINGS"
+                for line in _wrap(f"To fix: {fix}", 78):
+                    box.label(text=line, icon=icon)
+                    icon = "BLANK1"
             hidden = len(problems) - self.MAX_ENTRIES_SHOWN
             if hidden > 0:
-                box.label(text=f"... and {hidden} more (see the system console)",
-                          icon="BLANK1")
-
-        if report.fixes:
-            layout.separator()
-            layout.label(text="Suggested fixes:", icon="TOOL_SETTINGS")
-            box = layout.box().column(align=True)
-            for fix in report.fixes:
-                for line in _wrap(fix, 78):
-                    box.label(text=line)
+                layout.label(text=f"... and {hidden} more (see the system "
+                                  f"console)", icon="BLANK1")
 
         if report.error_count or report.warning_count:
             layout.separator()

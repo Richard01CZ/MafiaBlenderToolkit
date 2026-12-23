@@ -61,12 +61,13 @@ def has_alpha_texture(flags):
     """Whether a separate alpha-texture name follows the diffuse one.
 
     Matches what the game expects: the name is present when the alpha-texture
-    bit is set and none of the vetoing bits are, because a color-keyed,
-    truecolor or alpha-tested material carries its transparency in the diffuse
-    texture. The addon used to test the "Alpha Enable" bit here instead and
-    ignore the veto - the two rules agree on all 44655 materials shipped with
-    the game, but they part company on a hand-authored one, and getting a
-    field's presence wrong desyncs every byte after it.
+    bit is set and none of the vetoing bits are, because a color-keyed or
+    additive material, or one whose texture carries its own alpha, has no use
+    for a second texture. The addon used to test the Seen Through bit here (it
+    was labeled "Alpha Enable" then) and ignore the veto - the two rules agree
+    on all 44655 materials shipped with the game, but they part company on a
+    hand-authored one, and getting a field's presence wrong desyncs every byte
+    after it.
     """
     return bool(flags & MTL_ALPHATEX) and not (flags & MTL_NO_ALPHA_MASK)
 

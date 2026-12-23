@@ -312,6 +312,33 @@ def mesh_sharers(obj):
             if other.type == "MESH" and other.data is obj.data]
 
 
+def own_look(obj):
+    """What makes *obj* look unlike the mesh it shares, in words, or ``None``.
+
+    An instance repeats its source frame exactly, so it can only stand for an
+    object that shows its mesh as the mesh is: no modifier working on it in
+    the viewport, and every material slot showing the mesh's own material. A
+    material slot linked to the object rather than to the mesh, or a modifier,
+    makes the object look different from every other user of the mesh, and
+    written as an instance it would look like them in game instead.
+    """
+    if obj is None or obj.type != "MESH" or obj.data is None:
+        return None
+    modified = any(modifier.show_viewport for modifier in obj.modifiers)
+    shared = list(obj.data.materials)
+    painted = any(
+        slot.link == "OBJECT"
+        and slot.material != (shared[index] if index < len(shared) else None)
+        for index, slot in enumerate(obj.material_slots))
+    if modified and painted:
+        return "its modifiers and its own materials"
+    if modified:
+        return "its modifiers"
+    if painted:
+        return "its own materials"
+    return None
+
+
 #: The last plan made, kept until the scene changes. Planning a 1700-frame
 #: mission takes tens of milliseconds - far too long to repeat on every redraw
 #: of the object panel, which asks constantly and almost always about a scene

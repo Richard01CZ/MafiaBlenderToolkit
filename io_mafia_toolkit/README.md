@@ -1,4 +1,4 @@
-# Mafia Toolkit — 1.0.0
+# Mafia Toolkit — 1.2.0
 
 Blender addon for Mafia's LS3D formats: `.4ds` models, `.5ds` animations,
 `.tck` movement tracks and `.6ds` shadows. This began as a refactor of the
@@ -7,7 +7,7 @@ with a set of data-loss bugs fixed along the way.
 
 ## Installing
 
-Install `mafia-toolkit-1.0.0.zip` through
+Install `mafia-toolkit-1.2.0.zip` through
 *Edit → Preferences → Add-ons → Install from Disk*, then set the **Texture
 Folder** in the addon preferences to the game's `maps` directory so imports can
 find textures.
@@ -42,7 +42,7 @@ does need Python:
 build-dev.bat
 ```
 
-That writes `mafia-toolkit-1.0.0-dev.zip` beside the package and installs it
+That writes `mafia-toolkit-1.2.0-dev.zip` beside the package and installs it
 into the newest Blender it finds — worth using rather than zipping by hand,
 because a Blender upgrade starts a fresh config folder and leaves the addon
 behind in the old one. The Texture Folder does not carry across a Blender
@@ -57,7 +57,7 @@ The build that ships holds the addon and nothing else:
 build-release.bat
 ```
 
-That writes `mafia-toolkit-1.0.0.zip` and installs nothing, so the Blender you
+That writes `mafia-toolkit-1.2.0.zip` and installs nothing, so the Blender you
 work in keeps the workshop build. Either `.bat` passes anything typed after it
 straight to the build script, where `--no-install` and `--blender PATH` still
 work; the script itself is `io_mafia_toolkit/tools/build_addon.py`.
@@ -70,7 +70,7 @@ Requires Blender 5.2 or newer.
   installing, a tour, a first model, the checks, a prop with LODs, materials, a
   car, a character, animation and the rest.
 * **`LS3D-4DS-Field-Manual.html`** — the reference: every frame type, every
-  panel of switches, every check and what the format holds.
+  panel of switches, every button, every check and what the format holds.
 * **`LS3D-4DS-Dummy-Names.html`**, **`LS3D-4DS-User-Properties.html`**,
   **`LS3D-4DS-Flag-Usage.html`**, **`LS3D-4DS-Joint-Viewer.html`** — the names
   the game looks for, the text a frame can carry, which flags are really used,
@@ -123,9 +123,9 @@ through `importlib` instead. Inside each, ordinary relative imports work.
 
 | Folder | Holds |
 | --- | --- |
-| `common/` | `binary.py` reader/writer, `constants.py`, `convert.py` axis conversion, `report.py` |
+| `common/` | `binary.py` reader/writer, `constants.py`, `convert.py` axis conversion, `describe.py` the console's lines in words, `report.py` |
 | `4ds/codec/` | Pure-Python codec: bytes ↔ dataclasses. **No `bpy` import** |
-| `4ds/` | `importer.py` and `import_*.py`, `exporter.py` and `export_*.py`, `mesh.py`, `materials.py`, `validation.py`, `viewport.py`, `ops_*.py`, `ui.py` |
+| `4ds/` | `importer.py` and `import_*.py`, `exporter.py` and `export_*.py`, `mesh.py`, `materials.py`, `validation.py`, `viewport.py`, `gizmo_*.py` the handles, `box_snap.py` what a dummy's handle snaps to, `ops_*.py`, `ui.py` |
 | `5ds/` | `codec.py`, `io.py` (curves and actions), `ops.py`, `ui.py` (the sidebar) |
 | `tck/` | `codec.py`, `io.py` (the movement empty), `ops.py` |
 | `6ds/` | `codec.py`, `io.py` (shadow pieces as meshes), `ops.py` |
@@ -214,8 +214,745 @@ prefer, but expect the session to become unstable past roughly ten.
 
 ## What changed
 
-Blender shows it as **1.0.0**, with no warning beside the name, and asks for
+Blender shows it as **1.2.0**, with no warning beside the name, and asks for
 Blender 5.2 or newer - the version it has been proven on.
+
+### Flags are named for what they do
+
+Five switches had names that promised something else. Their places in the file
+and in a saved scene are the same, so nothing needs setting again: only the
+label and the tooltip changed.
+
+| Was | Now | What it does |
+|---|---|---|
+| Alpha Enable | **Seen Through** | Where the texture is see-through, enemies can look through a car, door or train, and a lamp's glow and baked light pass through any object. It never made anything transparent |
+| Truecolor Texture | **Alpha in Texture** | The texture carries its own transparency, in a 32-bit image's alpha channel or a 16-bit image's top bit |
+| No Presaved Texture | **Full Size** | The texture keeps its size when Low Detail Textures halves the others |
+| Texture Manager | **Loaded When Seen** | The texture is loaded when it is first drawn and let go when the memory is needed |
+| Skip Two-Sided Collision | **Optional to Hit** | Left out of collision tests that skip optional objects. The game makes none |
+
+The tooltips of Tint by Colors, Use Alpha Texture, Managed LOD, Renderable
+Object, Projection on Diffuse, Env Mapping Mode and the Ambient and Diffuse
+colors were put right as well. **Use Alpha Texture does not need another switch
+beside it**, and **Tint by Colors** is settled for the whole mesh: one material
+with it on is enough, the colors are the first material's, and emission is
+left out of it.
+
+### The guides follow the add-on
+
+- **The User Properties reference opens with *Words that match a flag*.** The
+  flag alone counts. Typing `no_fog`, `z_bias`, `no_shadow`, `no_proj`,
+  `AV_LIGHT` or `NO_MIRROR` into an object's user props sets nothing, and
+  deleting one changes nothing; type tags such as `SECT` and `SNGM` do nothing
+  either, since the Frame Type and Visual Type menus decide. The page used to
+  say the export reads these words and sets the matching switch, which the
+  add-on never did. It also says now that the export refuses text too long
+  for the format rather than cutting it.
+- **The User Guide's character chapter** has a new section, *4. Eyes, hats and
+  the face*, and *2. The mesh* is rewritten: one armature and one body mesh,
+  bound by its Armature modifier, with the armature's place in its Delta
+  Transform. A paragraph says that a joint takes only the vertex group of its
+  own name, and that the game looks a person's joints up by name, so the
+  game's own joint names are the ones to keep.
+- **Levels of detail** are described the right way round, in the guide as in
+  the tooltip (see *Levels of detail are drawn up to their distance* below).
+- **Sizing a dummy** has a section of its own in the Field Manual's Dummies &
+  targets chapter and in the User Guide's tenth chapter, and the Field Manual
+  has one for a dummy that is not in the middle of its box.
+
+### A part hung on an aimed joint lands where it is shown
+
+A character's neck is aimed at `targetN` in Blender: a target's link is shown
+by a Track To on the joint it links, so the neck is drawn turned toward the
+target. In game it is not. The game switches a character's targets off when
+it sets the character up, and the neck stays as it rests, turned only by the
+game's own head movement. The joint has always been written resting. A part
+hung on it with **Ctrl+P > Bone** - eyes, a hat - kept its place against the
+turned joint instead, so in game it came out turned away from the head by the
+whole of the aim, while Blender showed it in place.
+
+Such a part is now written where it sits against the body as Blender draws
+it, whenever the body bends with none of the turned joints in the part's chain
+- its own joint, those above it and those below it. An info line says so:
+*'eyes' hangs on the joint 'neck', which a constraint turns in Blender while
+'base' is drawn as it rests there, so 'eyes' is written where it is shown
+beside 'base'.* Where the body is painted to a turned joint, the head was seen
+turned together with the part, and the part keeps its place on the joint as
+before. **Selected Objects Only** gives the same place.
+
+**The body is no longer read crooked either.** A skinned mesh whose skeleton
+is posed is read with the skeleton's bone constraints held off, as its joints
+are written, so the aim of a neck no longer goes out in the vertices and the
+head no longer sits crooked on its own neck.
+
+### One skinned mesh to a model, bound by its Armature modifier
+
+**A model holds one skinned mesh**, and the export and **Check 4DS Scene**
+refuse a second: *A model holds one skinned mesh, and 2 are set to Single Mesh
+or Single Morph: ...* 1.1.0 allowed one to each armature, so two characters in
+one scene, or a body with a part skinned to an armature of its own, went out
+as one model. Its advice, to join them or reparent the extras, did not match
+the cause. The fix now says how each kind of part is built:
+
+- **A part that moves with one joint**, such as eyes or a hat, is an Object -
+  or a Morph, to keep its shape keys - hung on that joint: select it, then the
+  armature, pick the joint in Pose Mode (`neck` for the head) and press
+  **Ctrl+P > Bone**. Ctrl+P leaves a part where it stands only if it hung from
+  nothing before, so where one already hung from something the fix adds the
+  step that keeps it there: tick **Keep Transform** in the Adjust Last
+  Operation panel.
+- **A part that bends with the body** is joined into it with **Ctrl+J**.
+- **A second character** goes to a file of its own: select one character's
+  mesh and armature, and export with **Selected Objects Only**.
+
+The mesh the fix keeps as the body is the one called `base`, else the first
+one bound to an armature.
+
+**The Armature modifier is what binds a mesh to its joints.** 1.1.0 took
+parenting alone for a binding. A mesh parented to its armature with no
+modifier is not bent by Blender, and nothing says which vertex group holds
+what each vertex keeps with the body itself, so the export answered with a
+weight error for every vertex, and Fix Weights rewrote the skin instead of
+naming the cause. Such a mesh is now refused once, by name. The fix adds an
+Armature modifier (*Properties > Modifiers > Add Modifier > Deform >
+Armature*) with its Object set to the armature and, where a vertex group holds
+the body's own share (`base` on an imported character), the modifier's
+**Vertex Group** set to it with **Invert** on. Parenting the mesh to the
+armature as well does no harm, but it changes nothing in the file.
+
+The other ways a binding cannot be read are each said in their own words: a
+modifier with no Object set, a Vertex Group field naming a group the mesh does
+not have, a share group that is also a joint's own group, and a level of detail
+bound to another armature than its base. A skinned mesh bound to nothing is
+told to take an Armature modifier pointing at the character's armature, or to
+become an Object - or a Morph, where it has shape keys to keep.
+
+**A skinned mesh goes out with its armature.** With Selected Objects Only, a
+skinned mesh selected without its armature went out as a skin with no joints,
+which bends nowhere in game. It is refused now, with the fix to select the
+armature as well or turn off Selected Objects Only; an armature that is not in
+the scene at all gets a fix that links it in.
+
+Three cases that exported in 1.1.0 are refused now: two armatures in one
+scene each with a skinned mesh of its own, a skinned mesh parented to its
+armature with no Armature modifier, and a selection holding a skinned mesh but
+not its armature.
+
+### Weights: each rule said once, and Fix Weights asks before it changes anything
+
+**One message per rule, per mesh.** A mesh with thousands of broken vertices
+filled the report with a line apiece and pushed every other message out of
+the popup. Each weight rule is now one error for the mesh, with how many
+vertices break it and one of them for an example, and every one of them is
+listed in the console: more than two joint influences, two influences that are
+not a joint and its own parent, and joint weights that do not total 1.0 - for
+which the message says why it matters: *Blender scales them to add up; the
+game uses them as they are and gives whatever is missing to the joint's
+parent.* The fix is one line: *Press Fix Weights in the 4DS Model tab.*
+
+**Weight left in a group that names no joint is named as the cause.** A joint
+takes the vertex group of its own exact name and nothing else. A group renamed,
+or left behind by a deleted joint, used to show up only as vertices whose
+weights do not total 1.0, and Fix Weights then handed the missing part to the
+body instead of to the joint it was painted for. Now the group is named - *42
+vertices have part of their weight in the vertex group 'hand_L', which names no
+joint, so that part is not written and their weights do not add up to one* -
+and the message says which kind of group it is: one naming no joint, one
+naming a joint this skeleton no longer has, one named like the bones of a 3ds
+Max Biped, or the group an imported character keeps the body's own share in,
+while the Armature modifier's Vertex Group field does not name it. The fix
+gives the ways out that fit: rename the group after its joint, merge it into
+the joint's group with a Vertex Weight Mix modifier, or delete it and press
+Fix Weights. Paint that sits on a Biped's bone names alone, with none on the
+joints, is a warning instead: the joints are weighted from their influence
+boxes, which **Make Weights From Boxes** shows. A share group read with
+**Invert** off is said on its own as well.
+
+**Fix Weights asks every mesh before it changes any.** It could put one
+selected mesh right and then refuse the next, and Blender keeps no undo step
+for an operator that ends canceled, so the first could not be taken back. It
+refuses while the Armature modifier does not say how a mesh is shared, or
+while weight sits in a vertex group that names no joint, since settling the
+totals then would hand that weight to the body for good; its tooltip says so.
+A script calling `bpy.ops.ls3d.fix_weights()` on such a mesh now gets
+`CANCELLED`, with the weights left as they were, where it used to get a
+rewritten skin.
+
+### Where a character stands, and what the game needs of it
+
+**A moved character says how far, and which way back.** A character's place in
+its model is its armature's **Delta Transform**; the armature's own Location,
+Rotation and Scale are left for the game's animations. An armature moved as an
+object is refused as before, and the message now says that in those words, and
+how far it was moved. The fix gives both ways out: clear the move (*Object >
+Clear > Location, Rotation and Scale*), or keep it with **Set Default Mesh
+Origin** in the 4DS Model tab - the move goes into the Delta Transform and
+nothing moves on screen. Pressed on an armature that already stood at its hips
+but had been moved as an object, the button says what it did: *'...' already
+stood at its own hips. It had been moved ... as an object, and that went into
+its Delta Transform, so nothing moved on screen.* Where a character's mesh
+frame sits off Tommy's hip height because its own hips do, the warning gives
+how far they sit off along each axis, which is how the character is moved
+back.
+
+**Refused now, each with the fix that matches:**
+
+- **An armature parented to its own body mesh.** The body's frame is where the
+  armature stands, so each would be placed by the other. Fix: *Alt+P > Clear
+  and Keep Transformation*; the body may then hang on the armature or on
+  nothing, since its Armature modifier is what binds it.
+- **A skeleton with no skinned mesh, standing off what its joints hang from.**
+  Its joints hang straight from that frame, so wherever the armature stood off
+  it was lost. 1.1.0 refused this only for a skeleton hanging from nothing,
+  and wrote one hung on something without the offset. The message says how
+  far they would go out from where they stand, and the fix applies the
+  transforms (*Object > Apply > All Transforms*, after *Object > Apply > Parent
+  Inverse* where it hangs on something).
+- **A mesh with an Armature modifier on such a skeleton, but a rigid visual
+  type.** It is the body the skeleton was meant to have, and the fix sets it
+  to Single Mesh.
+
+A skeleton whose body is only left out - not selected, or in a collection
+outside the scene - is a warning, not a refusal, since it may be what was
+meant.
+
+**What the game needs of a character**, warned where it used to go out
+without a word and break in game:
+
+- **A person missing a joint the game looks up by name** - `back1`, `back3`,
+  `neck`, or the left or right thigh, shin, foot, arm, elbow or hand. The game
+  finds them by name to test where a shot hits, turn the head, place the feet
+  and put a weapon in the hand, and *a person missing one can crash the game
+  when it is shot at.* **Add > 4DS > Character Skeleton (preset)** has them
+  all.
+- **A face that cannot speak.** When a character talks, the game moves the
+  face of the Single Morph called `base` through three morph groups, each a
+  basis and four targets; a body whose morph groups are laid out any other way
+  is warned.
+- **A joint posed with a scale.** A pose is written as each joint's place and
+  turn, not its scale, so the joint goes out at the scale in its Joint Scale
+  field. The fix clears the pose's scale (*Alt+S*) and sets the scale wanted
+  in Joint Scale.
+- The warning for a body not called `base` now says what to do when another
+  object in the file already has that name.
+
+**On import**, two cases that came in silently, and that the next export then
+changed, are warned: a body hanging from a frame in the file while its armature
+comes in hung on nothing (fix: *Ctrl+P > Object (Without Inverse)*), and joints
+hanging from a frame that is not a joint, which a Blender armature cannot hold
+between its bones (the fixes move them in Edit Mode, split them off with
+*Armature > Separate Bones*, or hang the armature with *Ctrl+P > Object
+(Without Inverse)*).
+
+### Objects go where they are shown
+
+Several ways of hanging an object were written somewhere other than where
+Blender showed them:
+
+- **On the armature object**, rather than on one of its bones, an object went
+  out hanging from nothing, one hip height low. It now hangs from the skinned
+  mesh's frame, which is where the armature stands.
+- **On a level of detail**, it now hangs from the level's base. A level is not
+  a frame of its own: the game draws it where its base is.
+- **A level that does not stand on its base** is brought over onto it, so the
+  game draws it where the viewport shows it. A level whose place against its
+  base is mirrored has its faces turned to match, where it used to come out
+  inside out.
+- **An object parented to a vertex** is written where it is shown.
+- **A shape key pinned with Shape Key Lock** is let go while the mesh is read,
+  so the mesh is no longer written in that key's shape.
+
+A .blend made with 1.0.2 or 1.1.0 can export differently now wherever the old
+export got one of these wrong.
+
+**Warned, where the model cannot hold what Blender shows:**
+
+- **An object turned inside a parent that is scaled unevenly.** A frame holds a
+  place, a turn and a size but no skew, so the message says how far off its
+  corners stand in game.
+- **An object placed by a constraint**, which the model cannot hold: it is
+  written where its own transform puts it, and the message says how far that
+  is from where it is shown. Fix: apply the constraint from the arrow menu in
+  its header.
+- **A Track To made by hand toward a target** that does not link the object:
+  in game it does not turn to follow. The same is said of joints. The fix adds
+  the object to the target's list, which makes the constraint itself.
+- **A visual hung straight on the body mesh**, which in game follows no joint:
+  eyes hung on `base` stay put while the head turns. The fix hangs it on the
+  joint with Ctrl+P > Bone.
+- **Shape keys on an object whose visual type holds none**: it is written in
+  its basis shape. The fix applies them (*Apply All* in the Shape Keys menu) or
+  sets the type to Morph.
+- The warning for an object sized by a negative number, which turns every one
+  of its faces around, carries a fix of its own now.
+
+### What Blender shows and the model does not hold
+
+**Hiding is not hiding in game.** The export writes the scene's objects
+whether Blender shows them or not. A hidden object, or one switched off for
+renders, that is written into the model is now said - *Hiding something in
+Blender does not hide it in game* - with the way to have it start switched off
+in game instead: turn **Enable** off under Frame Flags in the 4DS Object
+Properties panel.
+
+**Two cases are refused**, because Blender stops working the object out and it
+would be written in a shape, or a place, Blender never shows:
+
+- **An object in a collection excluded from the view layer.** Fix: tick the
+  collection's checkbox in the Outliner.
+- **An object, or a collection, disabled in viewports while the object has
+  modifiers**, which Blender then does not apply. Fix: Show In Viewports under
+  Object properties > Visibility; for a collection, *Visibility > Enable in
+  Viewports* in the Outliner, or its monitor icon, which the Outliner's Filter
+  menu shows under Restriction Toggles.
+
+A scene holding either exported in 1.1.0 and is refused now.
+
+**What a model has no place for is named.** Curves, text and the like went
+missing without a word, and whatever hung from them went out hanging from
+nothing. They are named now, with what hung from them, and the fix converts a
+curve or a text to a mesh (*Object > Convert > Mesh*), or adds a light the game
+uses from *Add > 4DS > Light*. Blender's own cameras and lights, which every new
+scene has, are named in the console only. A **collection instance** is an empty
+showing a collection, and only the empty is written: the fix makes it real
+(*Object > Apply > Make Instances Real*). A mesh with **Shadow Piece** on that
+carries a material is pointed out, since it looks like an object of the model
+and is written only into its shadow; so is a mesh named as a portal of a sector
+but left at another frame type, which gives the sector no portal.
+
+**Two copies in one place.** Two switched-on objects with the same faces in the
+same place, drawn differently - other materials, the texture laid on another
+way, or shaded otherwise - are warned: *Unless a mission script switches one of
+them off, the game draws both there, one into the other.*
+
+**What a mesh loses on the way out** is said:
+
+- faces past the last material slot, written with no material and drawn
+  untextured in game;
+- loose vertices and edges, which belong to no face (*Mesh > Clean Up > Delete
+  Loose*);
+- a modifier that is off in the viewport and on for renders, since the model is
+  written as the viewport shows it;
+- every UV map but the active one, with a note when Blender draws the material
+  with another (the one with the camera icon);
+- no UV map at all under a texture, which shows one plain color in game;
+- color attributes, in the console: a model holds no vertex colors.
+
+Empty meshes carry fixes now, and a mesh several objects share is said once. A
+dummy whose empty Blender draws at another size than its box is warned, since
+the box is what the game uses and what the add-on outlines, and so is a skinned
+mesh that binds no vertex to a joint, which in game moves only as a whole.
+
+### An instance is made only of an object that looks like its source
+
+An instance repeats its source exactly. An object whose modifiers, or whose
+materials linked to the object rather than to the mesh, make it look unlike the
+other users of its mesh was written as an instance all the same, and in game
+looked like its source rather than the way Blender showed it. It is now written
+in full, and the object panel's **Instancing** box says why: *... its modifiers
+make it look unlike 'lamp', and an instance would look just like it.* An empty
+shared mesh, which went out as an instance of nothing, is never written as an
+instance either, and the box says each of its users goes out as a frame with no
+mesh. A scene with modified linked duplicates, or ones given materials of their
+own, writes more full frames than before.
+
+### Names: letters the file cannot store, and names the game cannot find
+
+**Letters are refused before they turn into question marks.** A model stores
+its names in the Central European Windows character set. A frame name, user
+props or texture file name with letters outside it - Cyrillic or Asian letters,
+say - was written with question marks, after which a frame could not be found
+by name and a texture was looked for under a name no file has. Such text is
+refused now, with the fix to use Latin letters, digits and common punctuation;
+Central European letters such as č or ř are fine. The .6ds export does the same
+for shadow piece names. A scene with such letters exported in 1.1.0, with
+question marks in the file.
+
+**Length is counted in letters.** A name too long is *... letters long, and the
+format holds 255*, where it used to give a count of bytes. The object panel
+says the same of user props over the limit, as *... letters - the format holds
+255*, and the fix for a texture name renames the image file.
+
+**Names the game would not find.** The game finds frames by name, so a doubled
+name, or a stray number on the end, breaks whatever looks the frame up. Warned
+now: two frames that would go out under one name; a joint and an object of the
+same name (*Rename the object; the joint's name is the one the game looks
+for*); the same joint names on two armatures; and a name ending in `.001`, the
+number Blender adds to keep two names apart, which is written with it.
+
+### Levels of detail are drawn up to their distance
+
+**The distance was described backwards.** A level is drawn up to its distance
+from the camera, the next level takes over beyond it, and only on the last
+level does 0 mean any distance. The guide and the **Switch Distance** tooltip
+had it the other way round, as the distance at which a level takes over. The
+tooltip now reads: *How far from the camera this level is drawn. The next level
+takes over beyond it, and on the last level 0 means it is drawn at any
+distance.*
+
+**Distances that leave a level unseen are warned**: a base with levels that is
+itself drawn up to 0 m, so the game never shows it; a level before the last at
+0 m; a level that reaches no further than one before it; and a last level with
+a distance, beyond which the object is not drawn at all. An empty level is said
+too, since the object shows nothing at that distance.
+
+**Naming is checked.** A level is found only by its exact name - lower case,
+numbered from 1 without a gap - and a mesh named nearly like one went out as an
+object of its own, drawn on top of the one it was meant to stand in for. Warned
+now: capital letters, a wrong number, a gap (*'car' has no _lod2, so 'car_lod3'
+is not taken as one of its levels*), and a base that is not a mesh. Refused: a
+level whose base is not in the scene, or not selected, which would go out as an
+object of its own, and more levels than a mesh holds - the mesh itself and
+_lod1 to _lod9. The panel's count of levels follows the same exact names. A
+level exported without its base, and a chain longer than a mesh holds, both
+exported in 1.1.0 and are refused now.
+
+### Counts the format cannot hold are refused, and nothing wraps round
+
+A count past what its field holds wrapped round, and the file was written
+broken without a word: a character with too many triangles of one material
+came out corrupt. Each limit is now refused by name before anything is
+written, so **Check 4DS Scene** sees it too:
+
+- more than 65,535 triangles of one material in a mesh - *A four-sided face
+  counts as two triangles* - with a fix that suggests a Decimate modifier, or
+  a copy of the material for part of the faces;
+- more than 255 materials in one mesh, and more than 65,535 materials or
+  frames in a model;
+- more than 255 lens flare elements, target links or portals of one sector;
+- more than 255 morph groups, or targets in one group.
+
+The refusal for too many vertices now says what splits them - flat-shaded
+faces, sharp edges, UV seams - and how to put each right.
+
+**The writer never wraps a number.** Below all of these, the file writer
+itself refuses any value that does not fit its field, so a count can never
+wrap silently again: *Nothing was written. Please report this with the scene:
+the export should have named the object it comes from.* And the reader refuses
+a file whose faces name a material past the file's own list, which is what a
+mesh with too many triangles of one material looks like when an earlier
+version of the add-on wrote it. Such a .4ds no longer imports; the message
+says to export it again from its .blend.
+
+### Morphs: a target naming a missing shape key is refused
+
+A morph target naming a shape key the mesh does not have - renamed in the
+Shape Keys list, or deleted - was written as the basis, so it never changed the
+shape in game. It is refused now, for the basis and for any other target:
+*Morph group 'G1' of 'base': its basis, the first of its targets, names the
+shape key 'G1_Basis', which 'base' does not have, so none of its targets could
+be written as it moves. A shape key renamed in the Shape Keys list drops out of
+its morph group this way.* The fix points the target at one of the mesh's
+shape keys again in the 4DS Morph tab, or removes it from the group.
+
+**A level of detail with none of the morph's shape keys, ahead of a level that
+has them,** is refused as well. The game gives each level's shapes to the mesh
+level of the same number, so a level left out handed every later level's
+shapes to the wrong mesh.
+
+**Shape keys no morph group holds** are left out of the file, and said so; the
+warning for a morph with no groups names the keys it leaves out.
+
+### Textures the game will not find, each said for what it is
+
+*Texture not found* covered every cause, and several were not said at all.
+Each is now said in its own words, with the fix that matches:
+
+- **packed** inside the .blend - the game loads a texture only from its maps
+  folder, by name, so the fix saves it there;
+- **made in Blender and never saved**, so there is no file at all;
+- **not in the texture folder** set in the add-on's preferences;
+- not at the place its image points to, with **no texture folder set** - one
+  warning for all of them, rather than one apiece;
+- **changed since the game saved a converted copy** of it in the maps folder:
+  the game loads that copy instead, so the fix deletes it and the game makes a
+  new one;
+- **two different images with one name**, which the game shows as the same
+  picture;
+- an image shown **only through Blender's own nodes**, with the material's 4DS
+  Diffuse Texture empty, so the game draws it without a texture.
+
+The fix for a sector, portal or occluder mesh with a material names the button
+that clears it, **Clear Material Slots**.
+
+### Setting a 4DS texture keeps a material's own nodes
+
+Setting a 4DS texture rebuilds the material's preview, and the rebuild used to
+wipe whatever node setup the material had of its own. It keeps it now, set
+aside below the preview in a frame labeled *Set aside: this material's own
+nodes*. The preview's output is the one drawn: a Material Output kept there for
+one renderer only is set to All, so it does not take over in that renderer.
+Blender's own starting pair, the Principled BSDF and Material Output every new
+material is given, is nobody's work and is still discarded.
+
+### Frame types say what made them, and which box to use
+
+- **A sector with too few faces** says what it probably is: named as a portal
+  but hanging from something that is not a sector; looking like a portal while
+  its name does not end in _portal and a number, with the name to give it; or
+  neither.
+- **An empty drawn as a Sphere is a lens flare**, and one with no elements
+  draws nothing. A light whose Display As had been changed to Sphere was told
+  only that a lens flare had no elements; the message now says what made it a
+  flare, and the fix includes setting Display As back to the light's shape.
+- **Fixes name where to go**: the Light, Projector, Sector or Portal box, or
+  View Box, in the 4DS Object Properties panel. Messages used to send people to
+  a "Portal panel" that does not exist.
+- **A frame type the object's shape no longer offers** is said: one picked
+  while the empty was drawn as Plain Axes, on an empty now drawn as a Cube,
+  say, which is always a Dummy. Fix: pick its frame type again, or set Display
+  As back to Plain Axes.
+- **A dropped target link says why**: the joint is no longer there by that
+  name, the armature is gone or not selected, or the link points at something
+  that is not a frame of the model - an armature itself, a curve, a level of
+  detail, a shadow piece or a portal.
+
+**Taking Sector back turns the faces out again.** Picking Sector turns a mesh's
+faces inward. Picked by mistake and then taken back, it left every face turned
+in, and the game would show the mesh's inside. Picking another frame type now
+turns them back outward, when this session's Sector pick turned them and no
+other object still uses the mesh as a sector, and the status bar says so.
+
+### Animation: the selection, keys that share a frame, and the movement track
+
+**Write Its Animation with Selected Objects Only.** The animation written
+beside a model is built from the objects the model is written from, so with
+Selected Objects Only it is the selection that has to hold something animated.
+The option's tooltip says so, and the dialog grays it, with the note *Nothing
+selected is animated.*, when nothing selected is. A still selection used to
+write a model claiming animated objects with no .5ds beside it, and the game,
+which opens the .5ds while loading such a model, counts the load as failed and
+ignores every mission entry for it. That is refused now, before anything is
+written: select the animated objects as well, or turn off Write Its Animation
+and set **Animated Objects** to 0 under Model. With a count of 0 it is a
+warning only.
+
+**Everything is checked before anything is written.** The animation and its
+movement track are built and checked before the model goes out, so a refusal
+in either leaves nothing written. Only the disk can still fail after that, and
+then the summary reads *Export FAILED: ... was written, its animation was not*.
+Where the model says it has animated objects, an error adds what that does in
+game: the load counts as failed, and the mission's settings for the model's
+objects are ignored.
+
+**Keys:**
+
+- **Two keys on one frame.** The old note said the first of the two is never
+  read, which was wrong: the game moves toward the first and jumps to the
+  second on that frame. The warning says so, with the fix to keep one key
+  there and, for a jump, put the key it jumps from on the frame before. An
+  import keeps the later of each pair, and says that nothing needs doing.
+- **Keys between whole frames** were rounded without a word. The file keeps
+  keys on whole frames only, and the warning says which frame each lands on,
+  with the fix *Key > Snap > Selection to Nearest Frame* in the Graph Editor.
+- Keys past the end are one message for the track, and an end frame past
+  65,535 or before 0 says where the end comes from: the scene's end frame, or
+  the last key with **Use Scene Frame Range** off.
+- An event cue value outside 0 to 65,535 is refused; it used to wrap round in
+  the file.
+- A .5ds export that fails says *(nothing was written)*, or *Could not write
+  ...*.
+
+**Check 5DS Animation checks the movement track too**: the model has to hang
+under the track's empty, and the track has to be one that would export. A
+broken track used to show up only at export.
+
+### Movement tracks turn in any rotation mode, and need something to move
+
+**Euler keys turn the actor.** A movement track's facing is read in its
+empty's own rotation mode, so Euler and axis-angle keys are written as facings.
+An empty keyed in Euler was written with no facing at all, and the actor never
+turned in game. **Use As Movement Track** no longer switches an empty to
+Quaternion when it already has rotation keys in another mode, which left those
+keys behind on a channel Blender no longer reads.
+
+**A scaled track is warned.** A movement track holds only position and facing,
+so in game the character keeps its own size, whatever size Blender draws it at
+under a scaled empty. The fix sets the scale back to 1 (*Object > Clear >
+Scale*), deletes the scale keys and clears the Delta Scale.
+
+**Importing a track with nothing to move is refused.** A .tck hangs above a
+character's armature or a model's top object, and imported into a scene with
+neither it came in hanging on nothing, which an export then wrote wrong. It is
+an error now: import the character's .4ds (and its .5ds) first, then the .tck.
+A script that imports a .tck into an empty scene gets that error where it used
+to get a warning. Loaded beside a .5ds with nothing at the top of the scene,
+the track is not loaded, and the warning says to import it on its own
+afterwards. A track whose facings and positions differ in count is refused,
+since a movement track carries one facing for every position.
+
+### Shadow pieces are written where they stand
+
+- **A piece hung on the frame it casts for** - with Ctrl+P > Object, Ctrl+P >
+  Bone, or by an import with **Hang On Model Frames** - is written where it
+  stands on that frame. One hung with Ctrl+P > Object used to be written
+  doubly offset. A piece not hung on its frame is written by its own location,
+  rotation and scale, which the game takes as relative to the frame, and the
+  export says how far from where it stands it then casts, with the ways to
+  hang it keeping its place.
+- **A skinned body's pieces are measured from the armature**, which is where
+  the body's frame stands, and Hang On Model Frames on a skinned body hangs
+  them on the armature.
+- **Modifiers are applied.** They were ignored.
+- **Faces with four or more corners are cut into triangles.** They used to be
+  left out, with a warning. The export dialog's triangle estimate counts every
+  face the same way.
+
+A .blend made with 1.0.2 or 1.1.0 with a piece hung by Ctrl+P > Object, with
+modifiers or with quads now writes a different .6ds.
+
+**Said now:**
+
+- a piece named after no object or joint in the scene, with the likely frame
+  suggested (Blender's `.001` endings are left off when matching);
+- a frame of the model that came in as `name.001`, because a shadow piece
+  already had the name;
+- on import, pieces showing at the scene origin away from the object or joint
+  they cast for, with the way to see them where the game casts them: delete
+  what the import added (*Delete Hierarchy*) and import again with Hang On
+  Model Frames ticked;
+- two pieces written under one name: the game casts from the first piece of a
+  name only, so the second casts nothing - join them with *Object > Join*;
+- an empty piece, with the fix to clear **Use As Shadow Piece**;
+- letters a name cannot store, refused as for a model.
+
+### A message's fix sits under it, and a file that cannot be read says why
+
+**The fix sits right under its message.** The report popup lists errors first,
+each message in a box of its own with its *To fix: ...* right under it, and a
+fix already shown above reads *To fix: the same as above.* The separate list of
+suggested fixes is gone: the popup cut it off after twelve messages, so a fix
+often could not be matched to its message. The console prints *To fix:* under
+its message too. The popup still shows the first twelve, and the console
+every one.
+
+**Read errors are in words.** All four readers name the file by its own name
+and give no offsets or raw headers. A file of another kind says what it is -
+*'tommy.5ds' is not a 4DS model: it starts the way a 5DS animation does* -
+with the import menu that opens it. An empty file, and one that ends before
+it should, say so, with *Use an undamaged copy, or export it again from its
+.blend.* A .4ds of another game names whose version it is, and that this
+add-on reads Mafia's, version 29; a cut-short .4ds names the frame or material
+it stopped in. A .tck of another version says the game reads version 4 only.
+Unknown frame and visual types and unknown key kinds are said in words, a file
+that cannot be opened says *Could not read ...*, and an unexpected error asks
+to be reported with the file.
+
+**A texture folder that does not exist is said.** Set to a path that is not
+there, it brought everything in gray with no reason given. The import now
+warns: *The texture folder set in the add-on's preferences does not exist, so
+textures will not be loaded*, and says where to point it.
+
+**The console names a material's switches.** Each material line of the import
+and export log printed the flag word as a number, to be decoded by hand. It
+now lists the switches by their panel names - *'glass' WOOD.BMP; Use Diffuse
+Texture, Alpha Additive* - with the environment texture's blend, mapping and
+tiling, and *no flags set* for a material with nothing on.
+
+### Ctrl and Shift held before grabbing a handle count
+
+Blender tells a handle about a modifier key only once the drag has begun, so
+Ctrl or Shift held down before grabbing did nothing. The faces of a mirror's
+view box, the faces and turning rings of a joint's influence box, and a light's
+range and cone handles now read both keys from the drag itself, as the dummy's
+handles do. On the face and range handles **Ctrl** steps by the viewport grid's
+step, the one Move takes, where it used to round to whole meters, which was no
+use on a box a few centimeters across; **Shift** makes the drag, and the step,
+a tenth as large. The rings still turn in steps of 5 degrees with Ctrl. The
+light's aim ball is unchanged.
+
+### A dummy is scaled by its handles, and they snap
+
+Dragging a face of a dummy's box used to rewrite the box's own numbers, which
+left the dummy itself off to one side of its box. The game's dummies are not made
+that way: nearly all of them are a cube centered on the dummy, and the long and
+flat ones are **scaled**. It is more than a matter of looks, since the game takes
+the dummy's position for the middle of its volume in several places. Dragging a
+face now scales the dummy, the opposite face staying where it is, and the dummy
+stays in the middle of its box.
+
+**Edges have handles too**, a bar on each, moving the two faces that meet there.
+A bar is left out where it would stand too close on screen to a face's handle,
+or to a nearer bar, to be grabbed on its own; on a small box the faces are the
+ones kept.
+
+**What a drag changes is a choice.** **Handles** - "What dragging a handle of a
+dummy's box changes" - sits in the dummy's panel and in the Dummy Boxes box of
+the 4DS Model tab:
+
+- **Scale**, the default, as above: the opposite side stays where it is, and
+  the dummy stays in the middle of its box.
+- **Box Only** changes the box alone. The dummy stays where it is, so its box
+  can stand off to one side of it.
+- **Move** moves the whole dummy, its size unchanged. With snapping, it moves
+  until the side you dragged meets what you point at. The face handles become
+  arrows.
+
+**Faces and edges snap**, by the header's magnet and snap menu, as Move does:
+the face or edge lands exactly on the corner, edge or face under the pointer -
+of a mesh or of another dummy's box. Blender's own snapping can do neither: it
+moves an empty by its origin alone, and offers nothing of an empty to snap to.
+The snap menu says which kinds of place count, and with Increment the steps are
+the viewport grid's, the ones Move takes. **Ctrl** turns snapping on or off
+while dragging - on with the magnet off, off with it on - and it counts when
+held down before the handle is grabbed. **Shift** goes finer, a tenth as far,
+and **Esc** puts the dummy back. While a drag lasts the header reads the size,
+or the move, along each axis, and what the side has landed on; the status bar
+lists the keys.
+
+**The handles stand where the box is under a scaled parent.** They used to count
+the dummy's own scale and not its parent's, so they floated off the box.
+
+**Center on Box** puts right a dummy already pulled off to one side: the dummy
+moves to the middle, and the box and everything hanging from it stay where they
+are. The dummy's panel offers it under a note when the box stands off to one
+side - *That is allowed, but the game takes the dummy for the middle of its box
+in several places.* A keyed dummy is left as it is, since its animation would
+put it back. The panel's **Size** is now the size in the scene, scale included.
+
+**For scripts:** the six properties the old face handles dragged,
+`ls3d_dummy_face_0` to `ls3d_dummy_face_5`, are gone, and reading or setting
+one raises an AttributeError. The box is its **Min** and **Max**, in the panel
+as before (`bbox_min` and `bbox_max` to a script).
+
+### The import names the materials whose opacity their mesh overrides
+
+The import's info line counted them and left the reader to work out which
+were meant: on a model with many materials, the number alone said nothing. It
+names them now, the first four and then *and N more*: *1 material(s) have an
+opacity their mesh overrides: '4ds_material_2'. The preview shows what the game
+draws.*
+
+### Tint by Colors, and settings that say what they do
+
+**Vertex Colors is Tint by Colors.** The material switch has nothing to do with
+vertex colors: it tints the texture by the Diffuse and Ambient colors in the
+Material Colors box. Its stored property name is unchanged, so no saved scene
+or script breaks.
+
+**Z-Bias** was described by the job it is usually given, decals. It now says
+what it does: the object is drawn with its depth pulled toward the camera, so
+where its faces lie in the same place as another surface it wins the depth test
+rather than fighting over the pixels - a fixed step, not a distance.
+
+**Dummy Frame**, the environment mapping mode for billboards, says the idea
+first now, and no longer names the first dummy sibling as the one it uses: with
+several, the game takes the last one written.
+
+**Env Intensity** had no tooltip at all, while the blend above it pointed to an
+"Amount slider" no control is called. The slider now says that only Blend by
+Amount reads it, and Blend by Amount names it by its own name.
+
+**Eleven flag descriptions say what the flag does and stop.** Among them the
+Shadows and Projection pairs, Renderable Object, Diffuse MipMap, Anim Alpha,
+Anim Diffuse and Color Key, which explained how they work at length. What a
+flag needs beside it, and where it does nothing at all, are kept.
+
+**The Field Manual gained the chapters it was missing**: **14 Lights**, **21
+Animations, tracks & shadows** - the .5ds, .tck and .6ds had no reference until
+then - and **23 Every button**, the add-on's buttons with their own
+descriptions, grouped by the panel they sit in. The chapters after them were
+renumbered. The User Guide's tenth chapter has a lamp walkthrough, *A lamp*.
 
 ### Importing through the command line, with a window open
 
@@ -316,9 +1053,10 @@ after a drag stepped over it to whatever was done before.
   moves. It used to draw over the middle of the box, on top of everything else,
   and a drag along it says nothing about a distance anyway. The same goes for a
   ring seen edge-on, which is a line through the rest.
-- **One kind at a time, if you like.** The 4DS Model tab has **Handles**: All,
-  Resize, Move or Turn. On a crowded skeleton, picking one kind leaves nothing
-  else to hit by mistake.
+- **One kind at a time, if you like.** The 4DS Model tab has **Handles**:
+  Resize, Move and Turn, a switch each (up to 1.0.2, one choice of All, Resize,
+  Move or Turn). On a crowded skeleton, leaving out the kinds not in use leaves
+  nothing else to hit by mistake.
 - **Every drag is a step of its own.** Letting go of a face, an arrow, a ring,
   a dummy's box or a light's aim ball leaves one step for Ctrl+Z to take back,
   and a drag let go where it started leaves none. A cancelled drag puts the box
@@ -429,7 +1167,7 @@ to be in Blender twice: as a bone called after the mesh, and as the mesh
 object's origin, and the two had to be kept in the same place by hand. A mesh
 whose origin was put anywhere else was refused, and moving the bone to the
 mesh instead - which the preset's message offered - put the frame at the feet,
-where every animation then lifted the body a metre into the air.
+where every animation then lifted the body a meter into the air.
 
 Now it is in Blender once, and it is the armature:
 
@@ -662,7 +1400,7 @@ A model's joints now come in as an armature that holds the file exactly:
   any that are missing.
 
   **A fitted box is built the way the game's own are.** The game's boxes sit
-  on their joint - their centre a hundredth of the way toward the joint below,
+  on their joint - their center a hundredth of the way toward the joint below,
   typically - and reach about a fifth of the way there either side, with the
   axis the weight runs along aimed down the chain: on Tommy that axis is
   within 11 degrees of the next joint for the median box. The box is where the
@@ -685,7 +1423,7 @@ A model's joints now come in as an armature that holds the file exactly:
   that touch nothing else, which a region spreading along edges could not
   reach; taking pieces as above, 86 are.
   In Pose Mode, the selected joint's box carries handles in the viewport: six
-  grey ones on its faces to resize it, three colored arrows to slide it along
+  gray ones on its faces to resize it, three colored arrows to slide it along
   its own axes and three rings to turn it, and it is drawn brighter than the
   rest. Leaving Pose Mode lets go of it - Blender keeps the bone selected, but
   in Object Mode a click picks the armature as a whole, so the handles used to
@@ -693,7 +1431,7 @@ A model's joints now come in as an armature that holds the file exactly:
   sixteen numbers, so what is drawn is what is written. A dragged face or
   arrow stays under the pointer: the drag is followed to the nearest point on
   the handle's own axis. It used to be measured against the axis drawn a whole
-  metre out, which perspective shrinks on one side of a box and swells on the
+  meter out, which perspective shrinks on one side of a box and swells on the
   other, so two opposite faces followed the pointer at different speeds - in
   one test view, 72% too far on one side. The same goes for a dummy's and a
   mirror's box. The **4DS Model**
@@ -829,7 +1567,7 @@ What it makes, all at the world origin:
   It makes no mesh. A character's mesh is the character's own: name yours
   `base`, set it to Single Mesh and bind it to the armature, with its origin
   wherever it happens to be. The game's character animations move the frame
-  called `base` - crouching drops it from 1.08 m to under half a metre, a side
+  called `base` - crouching drops it from 1.08 m to under half a meter, a side
   roll swings it through 0.9 to 1.07 m - and a key sets the frame's place
   outright rather than adding to it. A mesh called anything else is not moved
   by them at all, and a frame resting anywhere but hip height is carried to
@@ -958,7 +1696,7 @@ word are not a row of switches. Three runs of them each hold a small number:
 | 8-10 | Which blend the environment texture uses (0-7) | Env Blend Type |
 | 12-14 | How the environment texture's coordinates are made (0-7) | Env Mapping Mode |
 
-Bit 11, between them, is a switch of its own (Texture Manager). The older
+Bit 11, between them, is a switch of its own (Loaded When Seen). The older
 script named each of bits 8-10 and 12-14 as if it were a separate switch —
 Overlay, Multiply, Additive, Global Reflection, Project Y, Project Z — and bit 0
 as "unlit". Those names were wrong: Multiply, for instance, is the number 3,
@@ -1350,7 +2088,7 @@ What it catches:
   power of two, the game rounds them up to 1024 and 1024*.
   A note rather than a fault — the game ships 35 such textures itself. (With
   the game's Low Detail Textures option on, each side is halved before that
-  rounding, unless the material has No Presaved Texture set.)
+  rounding, unless the material has Full Size set.)
 - **An animated texture the frame counter cannot number.** The game builds each
   frame's name by writing two digits six characters back from the end, so the
   name has to look like `WATER00.BMP`.
@@ -1654,40 +2392,12 @@ The **Shadow** frame there is not the `.6ds` shadow beside the model. Those are
 a separate file, marked with *Shadow Piece* on a mesh; this is a frame type
 inside the model that happens to share the word. The panel says so on both.
 
-**A dummy's box has drag handles.** A dummy is a box and nothing else, and
-until now the only way to change one was typing six numbers. Select one and six
-handles appear, one per face; drag a face and the box follows. The numbers stay
-in the panel, because typing an exact figure is still the right way to enter an
-exact figure — this is for the times you are eyeing it against the model.
-
-They work on the 146 dummies an empty cannot draw as well as the 18996 it can,
-which is the reason for doing it this way rather than with the empty's own size.
-Sizing the empty was never an option: 8847 of the game's 19142 dummies carry a
-frame scale that is written to the file, so borrowing the object's scale for
-display would have corrupted nearly half of them.
-
-Each handle sits in the middle of the face it moves, and the two halves of that
-are kept apart on purpose. Where it is *drawn* comes from the face center, which
-moves whenever any face moves, so it is recomputed on the way to every draw —
-except for the handle currently being dragged, which Blender is already moving
-and which jumps if the matrix under it is rewritten. What it *reports* is
-measured along its own axis from the object's origin, the one point in a dummy
-no drag can shift, so dragging one face never changes the number another handle
-is working from.
-
-The handle is drawn and dragged by the addon rather than by one of Blender's
-stock gizmos. The stock arrow shows where a drag began as feedback, which on a
+**A dummy's box has drag handles**, on its faces and its edges. How they work is
+under [A dummy is scaled by its handles](#a-dummy-is-scaled-by-its-handles-and-they-snap)
+above. They are drawn and dragged by the addon rather than by one of Blender's
+stock gizmos: the stock arrow shows where a drag began as feedback, which on a
 handle already sitting on the thing it moves reads as a second handle stuck
-behind the first until you let go — and no flag turns that off. Owning the draw
-means one handle is drawn, once, wherever the face currently is. The drag is
-ours too: the handle's axis is projected to the screen and the pointer's travel
-measured along it, so it feels the same whichever way the view is turned, with
-the usual precise and snap modifiers.
-
-Each handle still drags a real property rather than a pair of callbacks —
-`ls3d_dummy_face_0` through `5`, computed from the box the same way every flag
-checkbox in this addon is computed from its flag word, so nothing extra is
-stored.
+behind the first until you let go.
 
 They appear only while the dummy is both active and selected — and only on a
 **cube** empty, which is the shape a dummy is. An empty stands for a frame by
@@ -1708,13 +2418,12 @@ An empty of any other shape is a helper somebody put in the scene. It gets no
 it out with a word about why rather than guessing it into the file.
 
 An empty you made yourself and set to Dummy has no box stored. The handles fall
-back to the size it is drawn at rather than collapsing onto the origin, and the
-first drag turns that into a real box.
+back to the size it is drawn at rather than collapsing onto the origin, which is
+also the box the export writes for it.
 
 Nothing is stored. The handles are placed from the object's transform and its
-box on the way to every draw, and dragging writes straight into the box the
-export reads. A face pushed past its opposite stops just short, since an
-inside-out box is not something the format can express.
+box on the way to every draw. A face pushed past its opposite stops just short,
+since an inside-out box is not something the format can express.
 
 The outline is blue at rest and **red** once the dummy is selected — its own
 color rather than the theme's orange, because it sits next to the empty's cube
@@ -1899,7 +2608,7 @@ screen.
   count widens the reflection rather than tiling it, as it does in the game.
 - **An untextured material shows its own diffuse color** instead of black. The
   game paints with that color exactly when there is no texture to paint with,
-  or when *Vertex Colors* asks for both. 306 materials previewed black before.
+  or when *Tint by Colors* asks for both. 306 materials previewed black before.
 
 ### Light the surface makes itself
 

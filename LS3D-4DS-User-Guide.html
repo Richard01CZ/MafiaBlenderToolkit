@@ -381,7 +381,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
 
   <nav class="nav">
     <div class="nav-brand">Mafia Toolkit</div>
-    <div class="nav-build">User Guide &middot; 1.1.0</div>
+    <div class="nav-build">User Guide &middot; 1.2.0</div>
 
     <h4>Start here</h4>
     <a href="#install">1 &middot; Installing</a>
@@ -409,7 +409,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       This is the way in: it starts at installing and walks through a prop, a car and a
       character, in the order you meet them. The <b>Field Manual</b> beside it is the reference
       to look single things up in, and the <b>README</b> is the record of what changed and why.</p>
-      <p>Everything here is written against <b>1.1.0</b>, on Blender 5.2 or newer.</p>
+      <p>Everything here is written against <b>1.2.0</b>, on Blender 5.2 or newer.</p>
     </header>
 
     <!-- ─────────────────────────────────────────────────── -->
@@ -417,7 +417,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       <h2><span class="num">01</span>Installing</h2>
 
       <p class="lead-in">Install the zip through <b>Edit &rsaquo; Preferences &rsaquo; Add-ons &rsaquo;
-      Install from Disk</b>, pick <code>mafia-toolkit-1.1.0.zip</code>, and switch it on. It asks for
+      Install from Disk</b>, pick <code>mafia-toolkit-1.2.0.zip</code>, and switch it on. It asks for
       Blender 5.2 or newer.</p>
 
       <figure class="shot" id="fig-g01">
@@ -429,10 +429,12 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
 
       <h3>The one setting to fill in</h3>
       <p><b>Texture Folder</b> has to point at the game&rsquo;s <code>maps</code> directory &mdash; the
-      folder holding <code>TOMMY1.BMP</code> and its thousands of neighbours. A model names its
-      textures by file name and nothing else, so without this an import comes in grey and says
-      <i>&ldquo;No texture folder configured; textures will not be loaded&rdquo;</i>. Nothing else is
-      broken by it: the model, its materials and every flag are read either way.</p>
+      folder holding <code>TOMMY1.BMP</code> and its thousands of neighbors. A model names its
+      textures by file name and nothing else, so without this an import comes in gray and says
+      <i>&ldquo;No texture folder configured; textures will not be loaded&rdquo;</i>. A folder that
+      has been moved or mistyped says so in its own words: <i>&ldquo;The texture folder set in the
+      add-on&rsquo;s preferences does not exist, so textures will not be loaded&rdquo;</i>. Nothing
+      else is broken by it: the model, its materials and every flag are read either way.</p>
 
       <div class="callout">
         <span class="label">A Blender upgrade forgets it</span>
@@ -494,22 +496,27 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         loads that too.</li>
       </ul>
 
-      <p>The <b>export</b> dialog has five:</p>
+      <p>The <b>export</b> dialog has four, and the model&rsquo;s <b>Animated Objects</b> count
+      under <i>Model</i>:</p>
       <ul>
         <li><b>Selected Objects Only</b> writes the selection instead of the scene. Every check and
-        every message then talks about those objects only.</li>
-        <li><b>Fix &gt;2 Joint Influences</b>, <b>Fix Non-Parent-Child Weights</b> &mdash; weight
-        corrections the game&rsquo;s own rules need. See <a href="#character">section 8</a>.</li>
+        every message then talks about those objects only. A skinned mesh needs its armature
+        selected with it, and a level of detail its base: left out, the export refuses rather
+        than write a skin with no joints, or a level as an object of its own.</li>
+        <li><b>Write Its Animation</b> writes a <code>.5ds</code> beside the model from the scene&rsquo;s
+        own actions. With Selected Objects Only it goes by what is selected, and is grayed with
+        <i>Nothing selected is animated</i> when none of it is. The animation and its track are
+        built and checked before a byte of the model is written.</li>
         <li><b>Fix Long Rotation Turns</b> splits a rotation that turns more than half a circle
         between two keys, which the game would otherwise play the short way round.</li>
-        <li><b>Write Its Animation</b> writes a <code>.5ds</code> beside the model from the scene&rsquo;s
-        own actions.</li>
         <li><b>Write Its Track</b> writes the <code>.tck</code> holding where the actor travels
         while that animation plays, under the same name again. On by default, and available while
         the animation is being written and an empty in the scene carries movement. The travel is a
         file of its own that the game opens beside the animation, so without it a model that came
         in with a <code>.tck</code> goes back out standing still.</li>
       </ul>
+      <p>The weight rules are not set in the dialog: the export only checks them, and <b>Fix
+      Weights</b> in the 4DS Model tab puts them right. See <a href="#character">section 8</a>.</p>
 
       <h3 id="animated-place">Where an animated object sits in the model</h3>
       <p>A <code>.4ds</code> holds one transform per frame, and an animation replaces it while it
@@ -601,7 +608,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
 ==============================================================
 [MBT/4DS] Version 29, 5 material(s), 24 frame(s)
 --- Materials ---
-  [Mat 01/05] TOMMY1.BMP 0x00040001
+  [Mat 01/05] TOMMY1.BMP; Use Diffuse Texture
 --- Frames ---
   [Frame 01/24] 'base' Visual/Single Morph
   [Frame 02/24] 'r_thigh' Joint
@@ -612,7 +619,10 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
 [MBT/4DS] Import OK: Tommy.4ds</code></pre>
 
       <p>Lines are tagged <code>[MBT/4DS]</code>, <code>[MBT/5DS]</code> and so on, so the add-on&rsquo;s
-      output can be picked out of a shared console.</p>
+      output can be picked out of a shared console. A material&rsquo;s line names the switches it
+      has on by the names the material panel gives them, or says <i>no flags set</i>. A
+      warning or an error with a fix is printed with it on the line under it, starting
+      <code>To fix:</code>.</p>
 
       <h3>What you are looking at</h3>
       <p>The model lands in a collection named after the file. Each object carries its frame type
@@ -642,7 +652,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         <img src="guide-images/15-check-report.png" alt="The check report, with a warning and the fix it suggests."
              onerror="this.closest('figure').classList.add('empty');this.remove();">
         <figcaption><b>Figure 4</b> The report. Errors stop an export; warnings let it through
-        and say what changed. Most carry a suggested fix.</figcaption>
+        and say what changed. Each carries its fix right under it, errors first.</figcaption>
       </figure>
 
       <h3>Errors stop the export. Nothing is written</h3>
@@ -663,22 +673,34 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
           <tr><td><b>Occluder is not a closed mesh</b></td>
           <td>Same reason: it is a volume, not a surface.</td></tr>
 
-          <tr><td><b>Lens flare has no elements</b>, or <b>element(s) N have no material</b></td>
-          <td>A flare draws its elements, and each one draws a material. Add elements in the
-          object panel and give each a material.</td></tr>
+          <tr><td><b>Drawn as a Sphere, which makes it a lens flare</b>, with no elements, or
+          <b>element(s) N have no material</b></td>
+          <td>A flare draws its elements, and each one draws a material. Add elements under
+          <b>Lens Flare</b> in the 4DS Object Properties panel and give each a material. An empty
+          drawn as a Sphere is always a lens flare, so a light whose Display As was changed by
+          mistake lands here: set Display As back to Cone.</td></tr>
 
           <tr><td><b>Projector has no material</b></td>
           <td>A projector paints a material, and the format keeps a material number where zero is
           not allowed. Point it at one in its panel.</td></tr>
 
-          <tr><td><b>Joint weights total N, not 1.0</b>, <b>N joint influences, but the format
-          allows 2</b>, or <b>weighted to two joints that are not a direct parent-child
-          pair</b></td>
-          <td>All three are the weight rules, and all three are put right by <b>Fix Weights</b>
-          under <i>Fixes</i> in the 4DS Model tab. Blender&rsquo;s own <b>Normalize All</b> cannot
-          do the totals &mdash; the mesh frame&rsquo;s share is not a joint, so it is not counted.
-          Or weight the vertex yourself to a joint and that joint&rsquo;s own parent, adding up to
-          one.</td></tr>
+          <tr><td><b>N vertices have joint weights whose total is not 1.0</b>, <b>more than 2
+          joint influences, but the format allows 2</b>, or <b>are weighted to two influences
+          that are not a direct parent-child pair</b></td>
+          <td>All three are the weight rules. Each is said once for a mesh, with how many
+          vertices break it and one of them as an example; the console lists every one. All
+          three are put right by <b>Fix Weights</b> under <i>Fixes</i> in the 4DS Model tab.
+          Blender&rsquo;s own <b>Normalize All</b> cannot do the totals &mdash; the mesh
+          frame&rsquo;s share is not a joint, so it is not counted. Or weight the vertex yourself
+          to a joint and that joint&rsquo;s own parent, adding up to one.</td></tr>
+
+          <tr><td><b>N vertices have part of their weight in the vertex group X, which names no
+          joint</b></td>
+          <td>A joint takes the vertex group of its own name and nothing else, so that part is not
+          written and those vertices no longer add up to one. Rename the group after its joint,
+          merge it into the joint&rsquo;s group with a Vertex Weight Mix modifier, or delete it
+          if the weight belongs to no joint; where it can tell, the message names the joint it
+          belongs on. Fix Weights refuses until then, since it would hand that weight to the body.</td></tr>
 
           <tr><td><b>Sized by a negative number, which turns every one of its faces
           around</b></td>
@@ -707,18 +729,55 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
           nothing is left half done.</td></tr>
 
           <tr><td><b>Armature has been moved as an object</b></td>
-          <td>An armature's own location, rotation and scale are left for the body's movement and
-          move nothing at rest, so a move left on them would be written nowhere. Clear its
-          transform, or press <b>Set Default Mesh Origin</b> to stand it where a character's
-          armature belongs.</td></tr>
+          <td>A character&rsquo;s place in its model is the armature&rsquo;s Delta Transform, and
+          the armature&rsquo;s own location, rotation and scale are left for the game&rsquo;s
+          animations, so a move left on them would be written nowhere. The message says how far
+          it was moved or turned. If that was a mistake, clear it (<b>Object &rsaquo; Clear
+          &rsaquo; Location, Rotation and Scale</b>). To keep it where it is, press <b>Set Default
+          Mesh Origin</b>, which clears the move without anything moving on screen.</td></tr>
 
-          <tr><td><b>Armature has no skinned mesh</b> but a Delta Transform</td>
-          <td>Give it the character mesh it is for &mdash; named <code>base</code>, with an Armature
-          modifier pointing at it &mdash; or, for a skeleton meant to stand alone, clear the Delta
-          Transform.</td></tr>
+          <tr><td><b>Armature has no skinned mesh</b>, and stands off what its joints hang
+          from</td>
+          <td>A skeleton with no skinned mesh stands for no frame: its joints hang straight from
+          what the armature hangs from, so it has to stand right on it, and the message says how
+          far its joints would go out. <b>Object &rsaquo; Apply &rsaquo; All Transforms</b>
+          (<b>Apply &rsaquo; Parent Inverse</b> first, where it hangs from something) stands it
+          there without moving a joint. For a character&rsquo;s skeleton, give it the mesh it is
+          for instead &mdash; named <code>base</code>, set to Single Mesh or Single Morph, with an
+          Armature modifier pointing at the armature. A mesh with that modifier but a visual type
+          that does not bend is named as the cause: set it to <b>Single Mesh</b>. A body that is
+          only left out &mdash; not selected, or in a collection outside the scene &mdash; is a
+          warning, not a refusal.</td></tr>
 
-          <tr><td><b>Armature has N skinned meshes</b></td>
-          <td>One armature carries one skinned mesh. Join them, or reparent the extras.</td></tr>
+          <tr><td><b>Armature is parented to the mesh it bends</b></td>
+          <td>The body&rsquo;s frame is where the armature stands, so the armature cannot hang
+          from its own body. Select the armature and press <b>Alt+P &rsaquo; Clear and Keep
+          Transformation</b>. The mesh&rsquo;s Armature modifier is what binds it.</td></tr>
+
+          <tr><td><b>A model holds one skinned mesh, and N are set to Single Mesh or Single
+          Morph</b></td>
+          <td>No model the game ships has two. Keep the body as the one skinned mesh. A part that
+          moves with one joint, such as eyes or a hat, is an <b>Object</b> &mdash; or a
+          <b>Morph</b>, to keep its shape keys &mdash; hung on that joint with <b>Ctrl+P &rsaquo;
+          Bone</b>, as <a href="#character">section 8</a> shows. A part that bends with the body is
+          joined into it with <b>Ctrl+J</b>. Two armatures, each with a mesh of its own, are two
+          characters: export each to a file of its own with <b>Selected Objects
+          Only</b>.</td></tr>
+
+          <tr><td><b>Set to Single Mesh and parented to the armature, but has no Armature
+          modifier</b></td>
+          <td>The modifier is what binds a mesh to its joints; parenting alone binds nothing.
+          Add one (<b>Properties &rsaquo; Modifiers &rsaquo; Add Modifier &rsaquo; Deform &rsaquo;
+          Armature</b>) and set its Object to the armature. Where a vertex group holds the
+          body&rsquo;s own share &mdash; <code>base</code> on an imported character &mdash; set
+          the modifier&rsquo;s Vertex Group to it and turn Invert on. A modifier with no Object, or
+          a Vertex Group field naming a group the mesh does not have, is refused in its own
+          words.</td></tr>
+
+          <tr><td><b>Bound to an armature that is not selected</b></td>
+          <td>With Selected Objects Only, the joints go out with their armature, so without it
+          no part of the mesh would bend in game. Select the armature as well, or turn Selected
+          Objects Only off.</td></tr>
 
           <tr><td><b>Joint has no influence box and no weights</b></td>
           <td>A joint has to say what it moves. Paint weights for it, or give it a box with
@@ -728,25 +787,74 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
           <td>Shape keys are morph targets, so the object is a morph: set its Visual Type to
           <b>Morph</b> or <b>Single Morph</b>. See <a href="#rest">section 10</a>.</td></tr>
 
-          <tr><td><b>Morph group: basis shape key is missing</b></td>
-          <td>The group's first target names a shape key that is no longer on the mesh. Remove
-          the target, or make a key of that name.</td></tr>
+          <tr><td><b>Morph group: its basis, or one of its targets, names a shape key the mesh
+          does not have</b></td>
+          <td>A shape key renamed in the Shape Keys list drops out of its morph group this way,
+          and the target would never change the shape. In the 4DS Morph tab, point the target at
+          one of the mesh&rsquo;s shape keys again, or remove it from the group.</td></tr>
 
-          <tr><td><b>Name is N bytes long</b></td>
-          <td>The format holds names in a fixed space. Shorten it.</td></tr>
+          <tr><td><b>Named as level N of X, but X is not selected</b>, or not in this
+          scene</td>
+          <td>A level of detail goes out with its base, or it would be written as an object of its
+          own. Select the base as well, or rename the level if it is meant to stand on its own. A
+          mesh holds ten levels at most: itself and <code>_lod1</code> to
+          <code>_lod9</code>.</td></tr>
+
+          <tr><td><b>Is in a collection excluded from the view layer</b>, or <b>disabled in
+          viewports</b> while it has modifiers</td>
+          <td>Blender stops working such an object out, so it would be written as Blender last saw
+          it, or without its modifiers. Tick the collection&rsquo;s checkbox in the Outliner to
+          include it again; turn <b>Show In Viewports</b> back on under Object Properties &rsaquo;
+          Visibility; for a collection, right-click it in the Outliner and pick <b>Visibility
+          &rsaquo; Enable in Viewports</b>. Or take it out of the scene if it is not part of the
+          model.</td></tr>
+
+          <tr><td><b>N triangles using one material, and a mesh can hold at most
+          65,535</b></td>
+          <td>A four-sided face counts as two triangles. Reduce the mesh, with a Decimate modifier
+          for instance, or give part of its faces a copy of the material. Every other count the
+          format cannot hold is refused by name the same way, before anything is written: more
+          than 255 materials in a mesh, 65,535 materials or frames in a model, 255 elements of a
+          lens flare, links of a target, portals of a sector, morph groups or targets of a group,
+          and 65,534 vertices in a mesh, where the message says what splits them &mdash;
+          flat-shaded faces, sharp edges or UV seams.</td></tr>
+
+          <tr><td><b>Name is N letters long, and the format holds 255</b></td>
+          <td>The format holds names in a fixed space. Shorten it. The same goes for a texture&rsquo;s
+          file name, which means renaming the image file, and for the text in User Props, which is
+          refused rather than cut.</td></tr>
+
+          <tr><td><b>Has letters a model file cannot store</b></td>
+          <td>Names, user props and texture file names are stored in the Central European Windows
+          character set, so Cyrillic, Greek or Asian letters would be written as question marks,
+          and the game finds frames and textures by name. Rename it using Latin letters, digits and
+          common punctuation; Central European letters such as &#269; or &#345; are fine.</td></tr>
+
+          <tr><td><b>Nothing among the selected objects is animated, so no .5ds would be written
+          beside the model</b></td>
+          <td>Said with Selected Objects Only and Write Its Animation, when the model still says
+          it has animated objects: the game then opens the <code>.5ds</code> while loading the
+          model, and without one the load counts as failed. Select the animated objects as well.
+          If what is selected is meant to stand still, turn off Write Its Animation and set
+          <b>Animated Objects</b> to 0 under <i>Model</i>.</td></tr>
         </tbody>
       </table>
 
       <h3>Warnings let it through</h3>
       <p>A warning means the file was written and something in it is not what you might expect
-      &mdash; a texture the folder does not hold, a character mesh not called <code>base</code>, a
-      joint with no box written the default one, weights corrected to the two the game allows.
-      Read them once; they say exactly what changed.</p>
+      &mdash; a texture the folder does not hold, or one packed inside the <code>.blend</code>; a
+      character mesh not called <code>base</code>; a joint with no box written the default one; a
+      hidden object, which is written all the same, since hiding something in Blender does not
+      hide it in game; a curve or a text left out, since a model has no place for one; two
+      switched-on objects with the same faces in the same place, drawn differently; a name still ending in the
+      <code>.001</code> Blender adds. Read them once; they say exactly what changed.</p>
 
       <div class="callout">
         <span class="label">The console has the full story</span>
-        <p>The dialog shows the first dozen entries. <b>Window &rsaquo; Toggle System Console</b> has
-        every one, in order, with the frame or material each belongs to.</p>
+        <p>The dialog shows the first dozen entries, errors first, each with its fix right under
+        it; a fix the one above already gave reads <i>To fix: the same as above</i>.
+        <b>Window &rsaquo; Toggle System Console</b> has every one, in order, with the frame or
+        material each belongs to.</p>
       </div>
     </section>
 
@@ -768,7 +876,10 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
 
       <h3>2. Its levels of detail</h3>
       <p>A LOD is a child of the mesh, named after it with <code>_lod1</code>, <code>_lod2</code> and
-      so on. The suffix is the whole rule: nothing else marks them.</p>
+      so on. The suffix is the whole rule: nothing else marks them. It has to be exact and lower
+      case &mdash; a <code>_LOD1</code>, or a <code>_lod2</code> with no <code>_lod1</code> before it,
+      is written as a mesh of its own, drawn on top of the one it was meant for, and the export
+      warns about it. A mesh holds ten levels at most, itself included.</p>
 
       <figure class="shot" id="fig-g05">
         <img src="guide-images/06-lod-list.png" alt="An object and its two LOD meshes, named by the suffix rule."
@@ -777,9 +888,15 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         parented to the mesh they belong to.</figcaption>
       </figure>
 
-      <p>Each LOD carries the distance it takes over at, in meters, in its own object panel. The
-      first one is the mesh itself, at zero. Give the coarser ones the distance you want the swap
-      to happen at &mdash; 10 m, 30 m &mdash; and remember the game measures from the camera.</p>
+      <p>Each level carries the distance it is drawn up to, in meters, in its own object panel,
+      and the game measures it from the camera. The game draws the first level whose distance
+      reaches as far as the camera is, so the mesh itself comes first with the shortest
+      distance &mdash; 10 m, say &mdash; each coarser LOD a larger one &mdash; 30 m &mdash; and the
+      last LOD 0, which means it is drawn at any distance. A last level above 0 makes the model
+      disappear beyond that distance. Every one of the game's own LOD chains runs this way, and
+      the export warns about a chain that does not: a level at 0 before the last, which reaches
+      nowhere, or one that never reaches past the level before it, so the game never shows
+      it.</p>
 
       <div class="callout">
         <span class="label">One frame, several meshes</span>
@@ -829,6 +946,14 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       the way the engine works it out, so it is the quickest way to see whether the switches you
       picked mean what you wanted.</p>
 
+      <p>The preview in the viewport is built in the material&rsquo;s own node tree. A material
+      that had nodes of its own keeps them: they are set aside in a frame labeled <i>Set aside:
+      this material&rsquo;s own nodes</i>, below the preview, and the preview&rsquo;s output is the
+      one drawn. Only Blender&rsquo;s starting pair, a Principled BSDF and a Material Output, is
+      thrown away. The game reads none of those nodes &mdash; a picture shown only through them,
+      with the 4DS Diffuse Texture left empty, is drawn without a texture, and the export says
+      so.</p>
+
       <h3>Color keys</h3>
       <p>A color-keyed material cuts away every pixel of one color &mdash; the game's usual way of
       making a fence, a sign or a railing. Switch on <b>Color Key</b> and the add-on reads the key
@@ -845,7 +970,11 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         <span class="label">Textures are named, not embedded</span>
         <p>A model holds file names. Anything you use has to exist in the game's
         <code>maps</code> folder under that name, in a format the game reads &mdash; and the add-on
-        warns at export about any that do not.</p>
+        warns at export about any that do not, each in its own words: an image packed inside the
+        <code>.blend</code>, one made in Blender and never saved, one outside the texture folder,
+        two different images that share a name, and a texture changed since the game saved a
+        converted copy of it in <code>maps</code> &mdash; the game goes on loading the copy while
+        the size is the same, so delete it and the game makes a new one.</p>
       </div>
     </section>
 
@@ -924,15 +1053,24 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       the one you have.</p>
 
       <h3>2. The mesh</h3>
-      <p>Name it <code>base</code>. Set <b>Frame Type: Visual</b> and <b>Visual Type: Single
-      Mesh</b> &mdash; or <b>Single Morph</b> if it has shape keys. Parent it to the armature and
-      give it an <b>Armature</b> modifier pointing at the same armature. Its origin can be
-      anywhere; what matters is the armature's.</p>
+      <p>A character is one armature and one body mesh. Name the mesh <code>base</code>. Set
+      <b>Frame Type: Visual</b> and <b>Visual Type: Single Mesh</b> &mdash; or <b>Single Morph</b>
+      for a face that talks. Give it an <b>Armature</b> modifier whose Object is the armature:
+      the modifier is what binds the mesh to the joints. Parenting the mesh to the armature as
+      well does no harm, but it changes nothing in the file, and a mesh parented with no modifier
+      is refused for that reason. The armature itself is never parented to its body: the
+      body&rsquo;s frame is where the armature stands. The mesh's own origin can be anywhere;
+      what matters is the armature's.</p>
+
+      <p>The armature's own Location, Rotation and Scale stay cleared. Where it stands, at hip
+      height, is its <b>Delta Transform</b>, and that is the place the file gives the body.</p>
 
       <p>If the armature is not standing where it should, press <b>Set Default Mesh Origin</b> in
       the 4DS Model tab. It works the place out from the character's own skeleton &mdash; 6.66 cm
       above the point midway between its <code>l_thigh</code> and <code>r_thigh</code> joints &mdash;
-      so a character of another size stands at its own hip height, not Tommy's.</p>
+      so a character of another size stands at its own hip height, not Tommy's. Pressed on an
+      armature that was moved as an object, it clears that move without anything moving on
+      screen.</p>
 
       <h3>What a mirror will reflect</h3>
       <p>A mirror's <b>view box</b> is what it is allowed to reflect, and whether a given object
@@ -951,8 +1089,8 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       middle for a box, rings and spokes for a light &mdash; which reads well on a crowded
       skeleton and badly when the shape itself is what you want to see. Every kind can be drawn
       <b>Solid</b> instead, with its own toggle, so a solid mirror box can sit beside wireframe
-      joint boxes. Solid means opaque: the outline colours are a little see-through, which suits a
-      line laid over the model, and the faces take the colour without the transparency so the
+      joint boxes. Solid means opaque: the outline colors are a little see-through, which suits a
+      line laid over the model, and the faces take the color without the transparency so the
       shape reads as a shape. A filled box therefore hides what is behind it &mdash; turn
       <b>In Front</b> on for that kind if you want to see through it. There are five: the joints&rsquo; influence boxes, the dummy boxes (and a
       mirror&rsquo;s bound, drawn with them), the mirrors&rsquo; view boxes, the projectors&rsquo;
@@ -960,8 +1098,8 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       each &mdash; filled and in front &mdash; in the <b>Sectors</b> box, and those work
       differently: a sector and a portal are meshes, so the toggle switches the object&rsquo;s own
       display between wire and solid rather than drawing anything extra. Filling either also asks
-      the viewport to colour objects by their own colour, which is where a sector&rsquo;s cyan and
-      a portal&rsquo;s purple are kept &mdash; without that they are the same grey as everything
+      the viewport to color objects by their own color, which is where a sector&rsquo;s cyan and
+      a portal&rsquo;s purple are kept &mdash; without that they are the same gray as everything
       else.</p>
       <p>A portal lies flat on the wall of its sector, so filled they would be two surfaces in the
       same place. A filled portal is therefore drawn by the add-on rather than by the object, and
@@ -972,7 +1110,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       kinds of light that set a sector&rsquo;s atmosphere draw nothing either way, because their
       ranges are not distances from the light. The faces are <b>shaded</b>, each by how square it stands to a light the box carries
       itself: a box is not in the scene and nothing in the scene lights it, so without that the
-      six faces would be one flat colour and the shape unreadable. A filled box also hides what
+      six faces would be one flat color and the shape unreadable. A filled box also hides what
       is behind it &mdash; its own far edges, the line down to its joint, the skeleton&rsquo;s
       lines &mdash; which otherwise showed through and read as something inside it. Turn <b>In
       Front</b> on for that kind alone if you want to see through it again. The joints' is in the <b>Joints</b> box, a mirror's view box in <b>Mirrors</b>, and a
@@ -1014,8 +1152,9 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       <p>Two things it leaves alone. A joint <b>aimed at a target</b> is turned by its link rather
       than by you, so the link is held off while the pose is taken and put back afterwards &mdash;
       otherwise the aiming would be baked into the joint for good. And because that link goes on
-      turning the joint, anything weighted to an aimed joint is always deformed a little, before
-      and after; that is what the link is for.</p>
+      turning the joint in Blender, anything weighted to an aimed joint is always drawn bent a
+      little, before and after. The game switches a character's targets off when it sets the
+      character up, so in game the joint stays as it rests.</p>
 
       <h3>3. Weights, or boxes</h3>
       <p>The game plays vertex weights, and it plays them under three rules: <b>at most two
@@ -1024,17 +1163,22 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       all three right at once and says what it changed. The export only checks them: it will not
       quietly rewrite your weights as it writes the file, so what goes out is what you can see.</p>
 
+      <p>Fix Weights asks every selected mesh before it changes any, so it never leaves a job half
+      done. It refuses, and changes nothing, while a mesh&rsquo;s Armature modifier does not say
+      how the mesh is shared, or while weight sits in a vertex group that names no joint: put
+      those right first, as the export&rsquo;s own message for them says.</p>
+
       <div class="callout">
-        <span class="label">Totalling one, and why Normalize All cannot do it</span>
+        <span class="label">Totaling one, and why Normalize All cannot do it</span>
         <p>The game uses a vertex's weights exactly as they are and gives whatever they do not
-        add up to to the joint's parent, so a vertex totalling more or less than one moves
+        add up to to the joint's parent, so a vertex totaling more or less than one moves
         differently in game from the way it looks in Blender &mdash; Blender scales them before it
         draws. One of the two influences a vertex may have can be <b>the mesh frame's own
         share</b>, which is the vertex group the Armature modifier names with <b>Invert</b> on;
         the joints at the top of the skeleton hang from that frame, so a joint blended against it
         is exactly what the format stores.</p>
         <p>That is why Blender&rsquo;s <b>Normalize All</b> cannot settle it: the share is not a
-        joint, so it is not counted &mdash; and with the joints already totalling one on their own
+        joint, so it is not counted &mdash; and with the joints already totaling one on their own
         there is nothing left for it to scale. <b>Fix Weights</b> does it instead. The joints keep
         what is painted on them and the share becomes whatever they leave; only where the joints
         alone come to more than one are they brought down.</p>
@@ -1054,6 +1198,16 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         written the weights its box makes. This is how the game's own models were built.</li>
       </ul>
 
+      <p>A joint takes the vertex group of its own name and nothing else, so name each group
+      exactly like its joint. Paint left on groups with other names &mdash; a 3ds Max Biped's
+      <code>Bip01 L Forearm</code>, say &mdash; is not used, and the export says which joint each
+      such group belongs on. Keep the game's own joint names, too: <code>back1</code>,
+      <code>neck</code>, <code>l_hand</code> and the rest. The game looks a person's joints up by
+      name to tell where a shot hits, to turn the head and to place the feet. The export warns
+      about a person missing <code>back1</code>, <code>back3</code>, <code>neck</code>, or the
+      <code>l_</code> and <code>r_</code> thigh, shin, foot, arm, elbow or hand: a person missing
+      one can crash the game when it is shot at.</p>
+
       <figure class="shot" id="fig-g07">
         <img src="guide-images/10-joint-boxes.png" alt="Influence boxes in green, with the handles on the joint being posed."
              onerror="this.closest('figure').classList.add('empty');this.remove();">
@@ -1063,7 +1217,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
 
       <h3>Working with the boxes</h3>
       <ul>
-        <li>In <b>Pose Mode</b>, the selected joint's box carries handles: six grey ones on its
+        <li>In <b>Pose Mode</b>, the selected joint's box carries handles: six gray ones on its
         faces to resize it, three arrows to slide it, three rings to turn it. Each kind keeps its
         own distance on screen, so a box a few centimeters across is still easy to hit, and
         <b>Handles</b> in the 4DS Model tab has a toggle for each kind &mdash; <b>Resize</b>,
@@ -1072,6 +1226,11 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         thing to misread, because they appear on the joint you have selected. To move the joint
         itself, use Blender's own shortcuts in Pose Mode &mdash; G, R and S. The panel says so
         under the toggles.</li>
+        <li>Hold <b>Ctrl</b> while dragging a face or an arrow and it goes in the viewport
+        grid&rsquo;s steps, the ones Move takes; <b>Shift</b> makes it finer, a tenth of the way.
+        On a ring Ctrl turns in steps of 5 degrees. Either key counts whether it was pressed
+        before the handle was grabbed or after. A mirror&rsquo;s view box and a light&rsquo;s
+        ranges are dragged the same way.</li>
         <li><b>Fit Influence Box</b> builds one the way the game's own sit: on the joint, aimed
         at the joint below it, reaching a fifth of the way there, and as wide as the mesh around
         it.</li>
@@ -1091,13 +1250,43 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         runs along the box's own Y.</figcaption>
       </figure>
 
+      <h3>4. Eyes, hats and the face</h3>
+      <p>A part that moves with one joint &mdash; eyes, a hat, glasses &mdash; is a separate mesh of
+      Visual Type <b>Object</b>, or <b>Morph</b> to keep shape keys, as the game's own hands are,
+      parented to that joint: select the part, then the armature, pick the joint in Pose Mode
+      (<code>neck</code> carries the head, and Tommy's eyes hang there) and press <b>Ctrl+P
+      &rsaquo; Bone</b>. A part that already hangs from something &mdash; anything that came in
+      with a model does &mdash; jumps by its old parent's place unless you tick <b>Keep
+      Transform</b> in the Adjust Last Operation panel that opens at the bottom left.</p>
+
+      <p>The neck is drawn <b>turned toward <code>targetN</code></b>, as its target link aims it,
+      while the export writes it as it rests, which is how the game shows a character. A part hung
+      on it goes into the file where it sits against the body as Blender draws it. A head painted
+      to the neck turns with it in Blender, and the part with them, so the two come out resting
+      together. A head weighted by influence boxes alone is drawn resting, and the part goes in
+      where you see it beside it, with a line in the report saying so. The body itself is read
+      with those links held off, so a turned neck is never baked into its vertices.</p>
+
+      <p>Hung on <code>base</code> or on the armature itself, a part follows no joint: it moves
+      with the body as a whole, and by its own animation if it has one &mdash; the game's hen
+      flaps its wings that way &mdash; but it never turns with the head, and hung on
+      <code>base</code> the export says so, in case that is not what you meant. A model holds one skinned
+      mesh, so a part like this never gets an Armature modifier or a Single type of its own.</p>
+
+      <p>Speech moves the face through the morph groups of <code>base</code>: three groups, each a
+      basis and four targets, as every character the game ships has them. A <code>base</code> set
+      to Single Morph with its groups laid out otherwise is warned about, since the parts speech
+      does not find stay still.</p>
+
       <h3>The limits</h3>
       <ul>
         <li><b>64 joints</b> below a skinned mesh. The game gathers no more, so the export
         refuses more. The game's own characters use 25 at most.</li>
-        <li><b>One skinned mesh per armature.</b></li>
+        <li><b>One skinned mesh per model.</b> No model the game ships has two.</li>
         <li>A vertex the mesh keeps for itself &mdash; not following any joint &mdash; holds its share
-        in the vertex group the Armature modifier holds back, with <b>Invert</b> on.</li>
+        in the vertex group the Armature modifier's <b>Vertex Group</b> field names, with
+        <b>Invert</b> on &mdash; <code>base</code>, on an imported character. With no such vertex,
+        leave the field empty.</li>
       </ul>
     </section>
 
@@ -1155,10 +1344,20 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         will play.</li>
         <li><b>Long turns.</b> A rotation of more than half a circle between two keys plays the
         short way round in game. <b>Fix Long Rotation Turns</b> splits them.</li>
+        <li><b>Two keys on one frame.</b> The game moves toward the first of them and jumps to the
+        second on that frame. Keep one key there; for a jump, put the key it jumps from on the
+        frame before.</li>
+        <li><b>Keys between whole frames.</b> The file keeps keys on whole frames only, so a key
+        at frame 10.5 is written at a whole frame, with what Blender shows there, and keys that
+        land on the same frame become one. In the Graph Editor, <b>Key &rsaquo; Snap &rsaquo;
+        Selection to Nearest Frame</b> puts them there yourself.</li>
         <li><b>The animated object count.</b> A model carries a number saying how many of its
         frames an animation drives. It follows what the scene has keyed on its own; pin it if you
         want a number of your own, and the tab says which it is doing.</li>
       </ul>
+
+      <p><b>Check 5DS Animation</b>, in the tab, runs all of this without writing anything, and
+      checks the movement track the way the export does as well.</p>
 
       <h3>Event cues</h3>
       <p>Cues are what the game listens for while an animation plays &mdash; a footstep, a sound,
@@ -1172,6 +1371,12 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       key the empty and the travel is what you keyed. The tab names which empty is carrying it,
       and the export refuses plainly if the model is not under it &mdash; the travel would never
       reach it.</p>
+      <p>The empty&rsquo;s turn is read in whatever rotation mode it is keyed in, so Euler keys
+      turn the actor as quaternion ones do. A track holds only position and facing: an empty
+      that is scaled is warned about, because Blender then draws the character at a size the
+      game never gives it. To bring a <code>.tck</code> in, import the character&rsquo;s
+      <code>.4ds</code> (and its <code>.5ds</code>) first: with nothing in the scene for the track
+      to move, the import is refused.</p>
     </section>
 
     <!-- ─────────────────────────────────────────────────── -->
@@ -1188,6 +1393,16 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       with <b>Use As Shadow Piece</b> in its object panel and export
       <b>File &rsaquo; Export &rsaquo; 6DS Mafia Shadow</b>. It is a separate file that lives beside
       the model, not something inside it.</p>
+      <p>Each piece is named after the frame it casts for, and is best hung on that frame
+      &mdash; select the piece, then the object, and press <b>Ctrl+P &rsaquo; Object (Keep
+      Transform)</b>, or <b>Ctrl+P &rsaquo; Bone</b> for a joint. Hung there, it is written where
+      it stands. A piece that is not is written by its own location, rotation and scale, which
+      the game takes as relative to its frame, and the export says how far off it would cast.
+      Modifiers are applied, and faces of four or more corners are cut into triangles. Importing
+      a <code>.6ds</code> with <b>Hang On Model Frames</b> ticked hangs every piece on its frame,
+      with the model already in the scene; a skinned body&rsquo;s pieces hang on its armature.
+      The game casts from the first piece of a name only, so two pieces written under one name
+      are warned about: join them with <b>Object &rsaquo; Join</b>.</p>
 
       <h3>Sectors and portals</h3>
       <p>A <b>sector</b> is a room: a closed mesh with its normals facing inward, which the engine
@@ -1195,6 +1410,11 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       of at most eight corners, parented to its sector and named after it with
       <code>_portal1</code>. Both are built by the Add menu, and the check has plenty to say about
       them if they are not closed.</p>
+      <p>Picking <b>Sector</b> as a mesh&rsquo;s frame type turns its faces inward for you. Picked
+      by mistake and taken back, it turns them outward again, as long as that pick turned them in
+      and no other object still uses the mesh as a sector; the status bar says so. A flat mesh set
+      to Sector under a sector is taken for a portal only by its name, ending in
+      <code>_portal</code> and a number, and the check suggests one.</p>
 
       <figure class="shot" id="fig-g10">
         <img src="guide-images/08-sector-portal.png" alt="A sector and its portal, seen from inside the room."
@@ -1246,10 +1466,12 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         <thead><tr><th>Frame</th><th>What it is</th></tr></thead>
         <tbody>
           <tr><td><b>Dummy</b></td><td>A named box: a mount point, a spawn marker, a script anchor.
-          The box is stored, so resizing the empty changes what is written.</td></tr>
+          Size it by its handles, below.</td></tr>
           <tr><td><b>Target</b></td><td>An empty holding links to other frames by name, bones
-          included. A link to something that is not being exported is dropped with a
-          warning.</td></tr>
+          included. A link to something that is not being exported is dropped with a warning
+          that says why: a joint renamed, an object not selected or gone from the scene, or a link
+          to something that is not a frame of its own, such as an armature rather than one of its
+          joints.</td></tr>
           <tr><td><b>Occluder</b></td><td>A closed volume that hides what is behind it.</td></tr>
           <tr><td><b>Light</b></td><td>The game's own light, with two-value falloff and a pair of
           cone angles that Blender's lights cannot hold, so it is its own thing. It shines along
@@ -1264,7 +1486,8 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
           back to that cube. A box that already has a size is never refitted, so a mirror read from
           a file keeps its own numbers exactly.</td></tr>
           <tr><td><b>Lens flare</b></td><td>A stack of sprites drawn along a line from a light.
-          Each element needs a material.</td></tr>
+          Each element needs a material. An empty drawn as a Sphere is one, so a light whose
+          Display As is changed to Sphere becomes a flare.</td></tr>
           <tr><td><b>Projector</b></td><td>A volume that paints a material onto whatever is inside
           it &mdash; a headlight, a lamp on a wall. It projects along local +Y, and the viewport
           paints it where the game would: see <a href="#projected">below</a>.</td></tr>
@@ -1273,6 +1496,37 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
           format does.</td></tr>
         </tbody>
       </table>
+
+      <h3>Sizing a dummy, and setting it against something</h3>
+      <p>Select a dummy and its box gets a handle on each face and a bar on each edge. What
+      dragging one does is the <b>Handles</b> choice, in the dummy&rsquo;s own panel and in the
+      <b>Dummy Boxes</b> box of the 4DS Model tab:</p>
+      <ul>
+        <li><b>Scale</b>, the default, scales the dummy: the face or the edge follows the
+        pointer, the far side stays, and the dummy remains in the middle of its box, which is how
+        the game&rsquo;s own are made.</li>
+        <li><b>Box Only</b> changes the box alone. The dummy stays where it is, so its box can
+        end up standing off to one side of it.</li>
+        <li><b>Move</b> moves the whole dummy, its size unchanged.</li>
+      </ul>
+      <table>
+        <thead><tr><th>While dragging</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><b>Ctrl</b></td><td>Turns snapping on or off, against the way the magnet in the
+          header is set. With snapping on, the header&rsquo;s snap menu decides what counts: the
+          face or the edge lands on a corner, an edge or a face of a mesh, or of another
+          dummy&rsquo;s box, or, left on Increment, goes in the viewport grid&rsquo;s steps, as
+          Move does.</td></tr>
+          <tr><td><b>Shift</b></td><td>Finer: a tenth of the pointer&rsquo;s way, and a tenth of
+          the step.</td></tr>
+          <tr><td><b>Esc</b></td><td>Puts the dummy back as it was.</td></tr>
+        </tbody>
+      </table>
+      <p>To stand a dummy against a wall: pick <b>Move</b> under Handles, grab the handle on the
+      side facing the wall, and point at the wall with snapping on &mdash; the dummy moves until
+      that face lies against it. With <b>Scale</b> the dummy stretches to the wall instead. If the
+      panel says a dummy&rsquo;s box stands off to one side of it, press <b>Center on
+      Box</b>.</p>
 
       <h3 id="projected">What a projector paints</h3>
       <p>A projector carries no mesh. It is a volume and a material, and the game works out as it
@@ -1308,7 +1562,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
         takes no paint at all, which is worth knowing before you conclude it is broken.</li>
         <li><b>Blend Mode.</b> <b>Additive</b> adds to the surface in game, so black parts of the
         texture add nothing and only light is left. <b>Alpha Blend</b> draws over it, hiding what is
-        underneath where the texture is opaque &mdash; which is what a tyre track or a scratch wants.</li>
+        underneath where the texture is opaque &mdash; which is what a tire track or a scratch wants.</li>
         <li><b>What the viewport can and cannot show.</b> Blender composites an overlay over the
         scene rather than adding into it, so an additive projector cannot brighten the surface it
         lands on. It is drawn with its brightness carried in its opacity instead: black shows
@@ -1323,7 +1577,7 @@ figure.shot.empty figcaption::after { content: " — picture not in place yet";
       in the <b>4DS Model</b> tab &mdash; it is drawing only, and changes nothing that is written.</p>
 
       <h3>Morphs, in short</h3>
-      <p>A morph is organised into <b>groups</b>, each holding an ordered list of targets that are
+      <p>A morph is organized into <b>groups</b>, each holding an ordered list of targets that are
       shape keys. The first target in a group is its basis, and everything in the group is
       written against it. The <b>+</b> makes a new shape key and adds it; the button below the
       pair takes one the mesh already carries; the <b>&minus;</b> removes the target
@@ -1386,8 +1640,8 @@ mbt --open "D:\models\tommy.4ds" --gui</code></pre>
 
       <h3>When something is wrong</h3>
       <ol>
-        <li>Press <b>Check 4DS Scene</b> and read what it says &mdash; most refusals carry a
-        suggested fix.</li>
+        <li>Press <b>Check 4DS Scene</b> and read what it says &mdash; every refusal carries its
+        fix, right under it.</li>
         <li>Open the system console for the full report.</li>
         <li>Import a model the game ships that does the thing you are trying to do, and look at
         how it is built. That is the reference that is always right.</li>
@@ -1396,7 +1650,7 @@ mbt --open "D:\models\tommy.4ds" --gui</code></pre>
 
     <hr>
     <footer>
-      <p>Written against Mafia Toolkit 1.1.0, on Blender 5.2. Behavior checked against what the
+      <p>Written against Mafia Toolkit 1.2.0, on Blender 5.2. Behavior checked against what the
       game actually does, and tested against every model shipped with Mafia.</p>
     </footer>
   </main>

@@ -338,20 +338,24 @@ MTL_ENV_BLEND_MASK      = 0b111 << MTL_ENV_BLEND_SHIFT
 MTL_ENV_UV_SHIFT        = 12
 MTL_ENV_UV_MASK         = 0b111 << MTL_ENV_UV_SHIFT
 
-MTL_TEXTURE_MANAGER     = 1 << 11
-MTL_ALPHA_ENABLE        = 1 << 15
+# Some of these names are older than what is known about the bits, and stay as
+# they are because everything reads them by name. The notes say what each does.
+MTL_TEXTURE_MANAGER     = 1 << 11   # loaded when first seen, let go when needed
+MTL_ALPHA_ENABLE        = 1 << 15   # sight, glows and baked light pass where
+                                    # the texture is see-through; it is drawn
+                                    # no differently
 MTL_DISABLE_U_TILING    = 1 << 16
 MTL_DISABLE_V_TILING    = 1 << 17
 MTL_DIFFUSE_ENABLE      = 1 << 18
 MTL_ENV_ENABLE          = 1 << 19
 MTL_FORCE_TRUECOLOR     = 1 << 20
 MTL_NO_COMPRESSION      = 1 << 21
-MTL_NO_CACHED_TEXTURE   = 1 << 22
+MTL_NO_CACHED_TEXTURE   = 1 << 22   # full size under Low Detail Textures
 MTL_DIFFUSE_MIPMAP      = 1 << 23   # mipmaps for the diffuse texture
-MTL_ALPHA_IN_TEX        = 1 << 24
+MTL_ALPHA_IN_TEX        = 1 << 24   # the texture carries its own alpha
 MTL_ALPHA_ANIMATED      = 1 << 25
 MTL_DIFFUSE_ANIMATED    = 1 << 26
-MTL_DIFFUSE_COLORED     = 1 << 27
+MTL_DIFFUSE_COLORED     = 1 << 27   # tinted by the ambient and diffuse colors
 MTL_DIFFUSE_DOUBLESIDED = 1 << 28
 MTL_ALPHA_COLORKEY      = 1 << 29
 MTL_ALPHATEX            = 1 << 30
@@ -386,9 +390,9 @@ TGA_ORIGIN_RIGHT = 0x10
 #: name is 99 and a count of 100 is the first one it cannot reach.
 MAX_ANIM_FRAMES = 100
 
-#: Any of these means no separate alpha-texture name is stored: a color-keyed,
-#: truecolor or alpha-tested material carries its transparency in the diffuse
-#: texture instead.
+#: Any of these means no separate alpha-texture name is stored: a color-keyed or
+#: additive material, or one whose texture carries its own alpha, has no use for
+#: a second texture.
 MTL_NO_ALPHA_MASK = (MTL_ALPHA_ADDITIVE | MTL_ALPHA_COLORKEY | MTL_ALPHA_IN_TEX)
 
 #: How the environment texture is combined with the surface: a small number in
@@ -443,8 +447,10 @@ ENV_UV_FRAME = 5
 #: Labels use Blender's axes; each option names the game's own letters too. The
 #: file stores the game's numbering unchanged - only the wording is translated,
 #: through the same Y/Z swap the rest of the addon uses. The two reflect modes
-#: follow the camera; the three planar modes project from world position and
-#: stay put as the object moves.
+#: follow the camera; the three planar modes project from world position, so the
+#: picture stays put as the object moves - except on a plain Object, which works
+#: its place out once, when it is first drawn, and carries the picture with it
+#: from then on.
 ENV_UV_ITEMS = (
     (str(ENV_UV_REFLECT_Y_POLE), "Reflect XZ", "Spherical reflection. U from the reflected X, V from "
                         "the reflected Z, with Y as the pole. Game axes: "
@@ -484,6 +490,11 @@ MAX_VERTICES_PER_LOD = 0xFFFE
 #: them with a uint16, so the ceiling there is the index range and there is no
 #: sentinel in the way.
 MAX_HULL_VERTICES = 0xFFFF
+#: A mesh stores its faces a material at a time, and counts each material's
+#: triangles in a uint16. The game's own largest is 21,808 (Pomni.4ds).
+MAX_TRIANGLES_PER_MATERIAL = 0xFFFF
+#: ...and counts the materials of one mesh in a single byte.
+MAX_MATERIALS_PER_MESH = 0xFF
 #: An occluder's face count has a ceiling the format itself does not state. The
 #: game builds an edge-adjacency table for the silhouette walk and holds each
 #: face index in it as a uint16, so past this the adjacency wraps and the walk
@@ -531,6 +542,11 @@ SECTORS_IN_FRONT_PROP = "ls3d_sectors_in_front"
 PORTALS_IN_FRONT_PROP = "ls3d_portals_in_front"
 #: Scene toggle: draw a dummy's box over everything in front of it.
 DUMMY_BOXES_IN_FRONT_PROP = "ls3d_dummy_boxes_in_front"
+#: Scene setting: what dragging a handle of a dummy's box does, and its choices.
+#: Scaling the dummy is how the game's own were shaped. The box alone can be
+#: changed too, which is the one way to stand it off to one side of its dummy.
+DUMMY_DRAG_PROP = "ls3d_dummy_drag"
+DRAG_SCALE, DRAG_BOX, DRAG_MOVE = "SCALE", "BOX", "MOVE"
 #: Scene toggle: outline what each mirror would reflect, by the same two tests
 #: the game makes - a reach against the view box, then the object's own bound
 #: against the box along every axis.
@@ -647,7 +663,8 @@ CF_POS_LOCKED  = 1 << 7   # the frame cannot be moved once the level runs
 # Bits 0, 1 and 3 do nothing; bit 2 belongs to the particle system, which a
 # model frame never reaches; bit 6 says the vertices are already in world space,
 # which is only ever true for geometry the game placed itself at runtime.
-RF_MANAGED_LOD = 1 << 4   # LOD follows texture residency instead of distance
+RF_MANAGED_LOD = 1 << 4   # LOD gives way to one whose texture is loaded, and
+                          # changes the texture alone
 RF_NO_MIRROR   = 1 << 5   # left out of mirror reflections
 RF_WORLD_SPACE = 1 << 6   # vertices are already in world space
 RF_FLAT_LIGHT  = 1 << 7   # one averaged light value across the whole object
@@ -661,10 +678,12 @@ LF_ZBIAS                 = 1 << 0   # depth pulled toward the camera, so a
                                     # coplanar surface is beaten outright
 LF_SHADOW_DIFFUSE        = 1 << 1   # receives shadows on solid faces
 LF_SHADOW_ALPHA          = 1 << 2   # ... and on transparent faces
-LF_IS_MESH_OBJECT        = 1 << 3   # visual is one of the object family - everything but mirrors
-LF_NO_TWOSIDED_COLLISION = 1 << 4   # left out of two-sided collision queries
-#: Note: the game never issues a two-sided collision query, so on its own this
-#: bit changes nothing.
+LF_IS_MESH_OBJECT        = 1 << 3   # visual is one of the object family -
+                                    # everything but mirrors and projectors
+LF_NO_TWOSIDED_COLLISION = 1 << 4   # left out of collision tests that skip
+                                    # optional objects. The game makes none, so
+                                    # it changes nothing; two-sidedness has no
+                                    # part in it, whatever the name says
 LF_PROJECTION_DIFFUSE    = 1 << 5   # receives projections on solid faces
 LF_PROJECTION_ALPHA      = 1 << 6   # ... and on transparent faces
 LF_NO_FOG                = 1 << 7

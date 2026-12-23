@@ -2038,18 +2038,18 @@ def run_regressions(models_dir, out_dir):
         scene.ls3d_animated_object_count = 0
         counted = export_op(os.path.join(out_dir, "says_none.4ds"))
         said = [m for m in heard if "animated object(s)" in m
-                and "are animated" in m]
+                and "being exported" in m]
         heard.clear()
         scene.ls3d_animated_object_count = 1
         export_op(os.path.join(out_dir, "says_one.4ds"))
-        quiet_when_right = not [m for m in heard if "are animated" in m]
+        quiet_when_right = not [m for m in heard if "being exported" in m]
     finally:
         report_module.Report.warn = original_warn
         scene.ls3d_animated_object_count = 0
     check("a model saying it has no animated objects while it has some is "
           "warned about",
           counted == {"FINISHED"} and len(said) == 1
-          and "but 1 of the things being exported are animated" in said[0]
+          and "but 1 of the things being exported is animated" in said[0]
           and quiet_when_right,
           f"exported {counted}, said {said}; quiet once the count is right "
           f"{quiet_when_right}")
@@ -2101,6 +2101,84 @@ def run_regressions(models_dir, out_dir):
           f"ceiling {ceiling}; {len(blob)} bytes vs {expected_size}; "
           f"read back {[(round(u, 3), round(v, 3)) for u, v in back.lods[1].shared_uv]}")
 
+    # A mesh counts the triangles of each material in a uint16, and the writer
+    # used to cut whatever it was given down to fit: a character of 34,004
+    # quads went out saying it had 2,472 triangles, and the game read the rest
+    # of the file from the wrong place. The export refuses such a mesh, and
+    # names it, and the writer refuses any number too big for its field.
+    import contextlib as _tri_context
+    import io as _tri_io
+
+    def _tri_heard(call):
+        buffer = _tri_io.StringIO()
+        with _tri_context.redirect_stdout(buffer):
+            outcome = call()
+        return outcome, buffer.getvalue()
+
+    def _strip(quads):
+        """A grid of *quads* four-sided faces, two triangles each, with far
+        fewer vertices than the vertex limit."""
+        wide = 256
+        rows = -(-quads // wide)
+        verts = [(x * 0.01, y * 0.01, 0.0) for y in range(rows + 1)
+                 for x in range(wide + 1)]
+        faces = []
+        for k in range(quads):
+            y, x = divmod(k, wide)
+            a = y * (wide + 1) + x
+            faces.append((a, a + 1, a + wide + 2, a + wide + 1))
+        mesh = bpy.data.meshes.new("dense")
+        mesh.from_pydata(verts, [], faces)
+        uv = mesh.uv_layers.new()
+        for loop in mesh.loops:
+            uv.data[loop.index].uv = verts[loop.vertex_index][:2]
+        mesh.shade_smooth()
+        dense = bpy.data.objects.new("dense", mesh)
+        bpy.context.scene.collection.objects.link(dense)
+        skin = bpy.data.materials.get("skin") or bpy.data.materials.new("skin")
+        mesh.materials.append(skin)
+        return dense
+
+    tri_limit = {}
+    tri_said = {}
+    for quads in (C.MAX_TRIANGLES_PER_MATERIAL // 2,
+                  C.MAX_TRIANGLES_PER_MATERIAL // 2 + 1):
+        fresh_scene()
+        _strip(quads)
+        target = os.path.join(out_dir, f"dense_{quads}.4ds")
+        if os.path.exists(target):
+            os.remove(target)
+        exported, said = _tri_heard(lambda: export_op(target))
+        checked, check_said = _tri_heard(lambda: bpy.ops.ls3d.check_scene())
+        tri_limit[quads * 2] = (exported, os.path.exists(target), checked)
+        tri_said[quads * 2] = said + check_said
+    over = C.MAX_TRIANGLES_PER_MATERIAL // 2 * 2 + 2
+    told = ("'dense' has 65,536 triangles using the material 'skin', and a "
+            "mesh can hold at most 65,535 triangles of one material")
+    wrapped = {}
+    for method, value in (("u8", 256), ("u16", 65536), ("u32", 1 << 32),
+                          ("u16", -32769)):
+        try:
+            getattr(_binary.BinaryWriter(), method)(value)
+            wrapped[f"{method}({value})"] = "written"
+        except _binary.FormatError:
+            wrapped[f"{method}({value})"] = "refused"
+    kept = _binary.BinaryWriter()
+    kept.u16(65535)
+    kept.u16(-1)
+    kept.u8(255)
+    check("a mesh with more triangles of one material than the format counts "
+          "is refused, and the writer cuts no number to fit",
+          tri_limit == {over - 2: ({"FINISHED"}, True, {"FINISHED"}),
+                        over: ({"CANCELLED"}, False, {"CANCELLED"})}
+          and tri_said[over].count(told) == 2
+          and "Decimate" in tri_said[over]
+          and set(wrapped.values()) == {"refused"}
+          and kept.getvalue() == b"\xff\xff\xff\xff\xff"
+          and C.MAX_TRIANGLES_PER_MATERIAL == 0xFFFF,
+          f"export/written/check {tri_limit}; said it twice "
+          f"{tri_said[over].count(told)}; writer {wrapped}")
+
     # An occluder's face count has a ceiling the format never states. The
     # silhouette walk indexes faces through a uint16 adjacency table, so past
     # 65535 it follows the wrong neighbors and nothing complains.
@@ -2121,11 +2199,11 @@ def run_regressions(models_dir, out_dir):
                        C.MAX_OCCLUDER_FACES + 1: "refused"},
           f"at the limit and one over: {verdicts}")
 
-    # A dummy is a box, and the only way to change it used to be typing six
-    # numbers. It has six drag handles now, one per face. They are placed from
-    # the transform and the box every redraw and nothing about them is stored,
-    # so what has to hold is the arithmetic: a handle sits exactly on its face
-    # whatever the object is doing, and dragging it moves that face and no other.
+    # A dummy has a drag handle on every face and edge of its box. They are
+    # placed from the transform and the box every redraw and nothing about them
+    # is stored, so what has to hold is the arithmetic: a handle sits exactly on
+    # its face whatever the object is doing, and a drag scales the dummy so that
+    # the face goes where it is taken and the one opposite stays.
     from mathutils import Vector as _Vector
     _gizmo = ls3d_module("4ds.gizmo_dummy")
     fresh_scene()
@@ -2166,51 +2244,85 @@ def run_regressions(models_dir, out_dir):
             worst = max(worst,
                         (at - boxed.matrix_world @ _Vector(center)).length)
 
-    # Dragging: every handle pulls outward, each moves one face only, and
-    # letting go where it started leaves the box exactly as it was.
-    boxed.bbox_min, boxed.bbox_max = (-1.0, -2.0, -3.0), (4.0, 5.0, 6.0)
-    boxed.scale = (2.0, 3.0, 0.5)
+    # Dragging scales, the way the game's own dummies are shaped. The face goes
+    # where it is dragged, the one opposite stays, and the box's own numbers are
+    # not touched - so the frame stays in the middle of a box that was centered
+    # on it, which is where the game takes the middle to be. Under a parent
+    # scaled and turned as well, since 4,713 of the game's hang from one.
+    holder = bpy.data.objects.new("holder", None)
+    bpy.context.collection.objects.link(holder)
+    holder.location, holder.rotation_euler = (300.0, -200.0, 15.0), (0.3, 0.1, 0.8)
+    holder.scale = (2.0, 0.5, 1.25)
+    strayed, shifted, off_middle, numbers = 0.0, 0.0, 0.0, []
+    for parent in (None, holder):
+        for low, high in (((-0.5,) * 3, (0.5,) * 3),
+                          ((-1.0, -2.0, -3.0), (4.0, 5.0, 6.0))):
+            boxed.parent = parent
+            boxed.bbox_min, boxed.bbox_max = low, high
+            for faces in (*((i,) for i in range(6)), *_gizmo.EDGES):
+                boxed.scale = (2.0, 3.0, 0.5)
+                boxed.rotation_euler = (0.4, -1.1, 0.9)
+                boxed.location = (5.0, -2.0, 7.0)
+                bpy.context.view_layer.update()
+                before = [_gizmo.part_center(boxed, (i,)) for i in range(6)]
+                ways = [_gizmo._outward(boxed.matrix_world, i) for i in range(6)]
+                drag = _gizmo.BoxDrag(boxed)
+                drag.resize({i: 0.75 for i in faces})
+                bpy.context.view_layer.update()
+                after = [_gizmo.part_center(boxed, (i,)) for i in range(6)]
+                for i in range(6):
+                    # measured in the box's own terms, where a face is a number
+                    went = drag.travel_to(i, after[i])
+                    strayed = max(strayed, abs(went - (0.75 if i in faces
+                                                       else 0.0)))
+                numbers.append(tuple(boxed.bbox_min) == low
+                               and tuple(boxed.bbox_max) == high)
+                if low[0] == -high[0]:
+                    middle = sum(after, _Vector((0.0, 0.0, 0.0))) / 6.0
+                    off_middle = max(off_middle, (
+                        middle - boxed.matrix_world.translation).length)
+                # ... and sliding keeps the size and moves every face alike
+                drag.slide({i: 0.75 for i in faces})
+                bpy.context.view_layer.update()
+                moved = [_gizmo.part_center(boxed, (i,)) - before[i]
+                         for i in range(6)]
+                want = sum((ways[i] * 0.75 for i in faces),
+                           _Vector((0.0, 0.0, 0.0)))
+                shifted = max(shifted, max((m - want).length for m in moved))
+                drag.restore()
+                numbers.append(tuple(boxed.scale) == (2.0, 3.0, 0.5)
+                               and tuple(boxed.location) == (5.0, -2.0, 7.0))
+    boxed.parent = None
+
+    # A face shoved past its opposite would turn the box inside out, so the
+    # drag stops just short instead.
+    boxed.bbox_min, boxed.bbox_max = (-0.5,) * 3, (0.5,) * 3
+    boxed.scale = (1.0, 1.0, 1.0)
     bpy.context.view_layer.update()
-    grew, restored, spilled = [], [], []
-    for index, (axis, _sign) in enumerate(_gizmo.FACES):
-        before = (tuple(boxed.bbox_min), tuple(boxed.bbox_max))
-        start = _gizmo.face_offset(boxed, index)
-        _gizmo.set_face_offset(boxed, index, start + 2.0)
-        after = (tuple(boxed.bbox_min), tuple(boxed.bbox_max))
-        grew.append(after[1][axis] - after[0][axis]
-                    > before[1][axis] - before[0][axis])
-        spilled.append(sum(1 for a in range(3) if a != axis
-                           and (before[0][a], before[1][a])
-                           != (after[0][a], after[1][a])))
-        _gizmo.set_face_offset(boxed, index, start)
-        restored.append(abs(_gizmo.face_offset(boxed, index) - start) < 1e-5)
+    _gizmo.BoxDrag(boxed).resize({0: -1000.0})
+    clamped = 0.0 < boxed.scale[0] < 0.001
 
-    # A face shoved past its opposite would invert the box, which the format
-    # cannot express, so the drag stops just short instead.
-    _gizmo.set_face_offset(boxed, 0, -1000.0)
-    clamped = boxed.bbox_min[0] < boxed.bbox_max[0]
-
-    # And dragging a plain empty that never had a box gives it one.
+    # An empty nobody has given a box is scaled too, and left without one.
     plain = bpy.data.objects.new("plain_dummy", None)
     bpy.context.collection.objects.link(plain)
     plain.empty_display_type = "CUBE"
     plain.ls3d_frame_type = str(C.FRAME_DUMMY)
     plain.empty_display_size = 0.5
-    had_none = not any(plain.bbox_min) and not any(plain.bbox_max)
-    # An offset is the distance from the origin, so dragging the +Z face out to
-    # 2.0 puts that face at 2.0 and leaves the other five where the empty drew
-    # them.
-    _gizmo.set_face_offset(plain, 5, 2.0)
-    materialized = (tuple(round(v, 3) for v in plain.bbox_min) == (-0.5, -0.5, -0.5)
-                    and tuple(round(v, 3) for v in plain.bbox_max) == (0.5, 0.5, 2.0))
+    bpy.context.view_layer.update()
+    _gizmo.BoxDrag(plain).resize({5: 1.0})
+    bare = (tuple(round(v, 6) for v in plain.scale) == (1.0, 1.0, 2.0)
+            and tuple(round(v, 6) for v in plain.location) == (0.0, 0.0, 0.5)
+            and not any(plain.bbox_min) and not any(plain.bbox_max))
 
     check("a dummy's box has drag handles that sit exactly on its faces",
-          worst < 1e-4 and all(grew) and all(restored) and not any(spilled)
-          and clamped and had_none and materialized
-          and _gizmo.LS3D_GGT_DummyBox.poll(bpy.context),
-          f"worst handle error {worst:.2e}; grow {all(grew)}, "
-          f"restore {all(restored)}, other axes touched {sum(spilled)}, "
-          f"clamped {clamped}, box made from a bare empty {materialized}")
+          worst < 1e-4 and _gizmo.LS3D_GGT_DummyBox.poll(bpy.context),
+          f"worst handle error {worst:.2e}")
+    check("dragging a dummy's face or edge scales it and leaves the rest standing",
+          strayed < 2e-4 and shifted < 2e-4 and off_middle < 2e-4
+          and all(numbers) and clamped and bare,
+          f"faces off by {strayed:.2e}, slid ones by {shifted:.2e}, middle off "
+          f"the frame by {off_middle:.2e}, numbers kept {all(numbers)}, "
+          f"stopped short {clamped}, bare empty {bare}")
 
     # The outline has a color of its own at rest and another once the dummy is
     # picked, so it is obvious which box you are about to edit.
@@ -2234,31 +2346,26 @@ def run_regressions(models_dir, out_dir):
           f"at rest {tuple(round(c, 2) for c in at_rest.get(odd, ()))}, "
           f"picked {tuple(round(c, 2) for c in picked.get(odd, ()))}")
 
-    # A handle is centered on its face, so dragging any face does move where the
-    # other five are drawn - their faces have new middles. What must not move is
-    # the *value* each one reports, because that is what Blender's drag arithmetic
-    # is built on: shift the number under a handle that is not being dragged and
-    # it jumps the moment you grab it.
+    # A drag is worked out from how the dummy stood when it began, never from
+    # the step before: a hundred moves and back leave the very same numbers, and
+    # every handle is on its own face all the way.
     fresh_scene()
     dragged = bpy.data.objects.new("dragged", None)
     bpy.context.collection.objects.link(dragged)
     dragged.empty_display_type = "CUBE"
     dragged.ls3d_frame_type = str(C.FRAME_DUMMY)
     dragged.bbox_min, dragged.bbox_max = (-1.0, -2.0, -3.0), (4.0, 5.0, 6.0)
+    dragged.scale, dragged.location = (0.3, 0.7, 1.1), (383.1, -71.7, 3.3)
     bpy.context.view_layer.objects.active = dragged
     bpy.context.view_layer.update()
 
     disturbed, off_face = [], []
+    was = (tuple(dragged.scale), tuple(dragged.location))
     for index in range(6):
-        before = [round(_gizmo.face_offset(dragged, i), 4) for i in range(6)]
-        _gizmo.set_face_offset(dragged, index,
-                               _gizmo.face_offset(dragged, index) + 2.0)
+        drag = _gizmo.BoxDrag(dragged)
+        for step in range(100):
+            drag.resize({index: 0.037 * step})
         bpy.context.view_layer.update()
-        after = [round(_gizmo.face_offset(dragged, i), 4) for i in range(6)]
-        moved = [i for i in range(6) if before[i] != after[i]]
-        if moved != [index]:
-            disturbed.append((index, moved))
-        # and every handle is still on the middle of its own face
         low, high = _dummy_box(dragged)
         for i, (axis, sign) in enumerate(_gizmo.FACES):
             at = _gizmo.handle_matrix(dragged, i).translation
@@ -2266,11 +2373,13 @@ def run_regressions(models_dir, out_dir):
             center[axis] = (high if sign > 0 else low)[axis]
             if (at - dragged.matrix_world @ _Vector(center)).length > 1e-4:
                 off_face.append((index, i))
-    check("dragging one face leaves every other handle's value alone",
+        drag.resize({index: 0.0})
+        bpy.context.view_layer.update()
+        if (tuple(dragged.scale), tuple(dragged.location)) != was or drag.changed():
+            disturbed.append(index)
+    check("a drag let go where it began leaves the very same numbers",
           not disturbed and not off_face,
-          "each drag moved only its own value, and all six stayed centered"
-          if not disturbed and not off_face
-          else f"values disturbed {disturbed}, handles off their faces {off_face}")
+          f"changed by {disturbed}, handles off their faces {off_face}")
 
     # The maths above is reachable from a test; the gizmo group's own hooks are
     # not, because a real one needs a 3D region. So they are run against a stand
@@ -2319,31 +2428,30 @@ def run_regressions(models_dir, out_dir):
 
     built = [name for name, _g in group.gizmos.made]
     placed = all(hasattr(g, "matrix_basis") for _n, g in group.gizmos.made)
-    # Each handle drags a real property rather than a pair of handlers, the way
-    # Blender's own gizmo template does: a handler-bound target is read
-    # differently once a drag is running.
-    wired = all(getattr(g, "target", (None, None))[0] is hooked
-                for _n, g in group.gizmos.made)
-    # ... and each one reaches its own face, not the last index of the loop
-    reads = sorted(round(getattr(hooked, g.target[1]), 3)
-                   for _n, g in group.gizmos.made) if wired else []
+    # One for each face and one for each edge, and no two of them the same.
+    parts = [g.faces for _n, g in group.gizmos.made]
+    whole = (len(set(parts)) == 18
+             and sorted(len(p) for p in parts) == [1] * 6 + [2] * 12
+             and all(_gizmo.FACES[p[0]][0] != _gizmo.FACES[p[1]][0]
+                     for p in parts if len(p) == 2))
+    sits = all((g.matrix_basis.translation
+                - _gizmo.part_center(hooked, g.faces)).length < 1e-5
+               for _n, g in group.gizmos.made) if placed else False
 
     # And the group is configured the way Blender's own arrow template is:
     # anything extra there is what drew the dragged handle twice.
     options = _gizmo.LS3D_GGT_DummyBox.bl_options
     check("the gizmo group's own hooks run without tripping over a name",
-          hooks_ran and len(built) == 6
-          and set(built) == {_gizmo.LS3D_GT_DummyHandle.bl_idname}
-          and placed and wired
-          and reads == sorted([1.0, 4.0, 2.0, 5.0, 3.0, 6.0])
+          hooks_ran and set(built) == {_gizmo.LS3D_GT_DummyPart.bl_idname}
+          and placed and whole and sits
           and options == {"3D", "PERSISTENT"}
           # ours is the only drawing there is, so it keeps drawing through a
           # drag rather than leaving the face bare
           and all(getattr(g, "use_draw_modal", False)
                   for _n, g in group.gizmos.made),
           complaint or f"{len(built)} handle(s) built, matrices set {placed}, "
-                       f"handlers wired {wired}, offsets {reads}, "
-                       f"options {sorted(options)}")
+                       f"every face and edge once {whole}, on their places "
+                       f"{sits}, options {sorted(options)}")
 
     # The drag is ours now, so its guard is worth pinning down: with nothing
     # to project through there is no honest answer for how far the pointer
@@ -2406,6 +2514,341 @@ def run_regressions(models_dir, out_dir):
     check("a face follows the pointer, whichever side of the box it is on",
           all(d is not None and abs(d - 0.1) < 1e-4 for d in followed),
           f"pointed 10 cm out, the two faces went {followed}")
+
+    # An edge has two ways to go and follows the pointer in both. Seen along
+    # its own length it is taken across the screen; seen side on, where the
+    # plane it moves in is a line, it keeps to the one way the pointer can say.
+    fresh_scene()
+    edged = bpy.data.objects.new("edged", None)
+    bpy.context.collection.objects.link(edged)
+    edged.empty_display_type = "CUBE"
+    edged.ls3d_frame_type = str(C.FRAME_DUMMY)
+    edged.bbox_min, edged.bbox_max = (-0.5,) * 3, (0.5,) * 3
+    edged.scale = (0.4, 0.6, 0.5)
+    edged.location = (0.1, 0.2, 0.9)
+    bpy.context.view_layer.update()
+
+    class _Along:
+        """Looks straight along the world's own Y, so X and Z lie flat."""
+        is_perspective, view_distance = True, 2.0
+
+        def __init__(self):
+            eye = _Mat.Translation((0.1, -3.0, 0.9)) @ _Mat.Rotation(
+                _math.radians(90.0), 4, "X")
+            self.view_matrix = eye.inverted()
+            self.window_matrix = _Perspective().window_matrix
+            self.perspective_matrix = self.window_matrix @ self.view_matrix
+
+    class _InLine:
+        region, region_data = _Region(), _Along()
+
+    edge_off = []
+    for view, faces, want in (
+            (_InLine, (1, 5), {1: 0.12, 5: -0.07}),    # along Y: both ways
+            (_InView, (1, 5), {1: 0.10, 5: 0.06}),     # the same, at an angle
+            (_InLine, (3, 5), {3: 0.0, 5: 0.08})):     # along X: up alone
+        at = _gizmo.part_center(edged, faces)
+        goal = at + sum((_gizmo._outward(edged.matrix_world, i) * d for i, d in want.items()),
+                        _DVec((0.0, 0.0, 0.0)))
+        went = _gizmo._edge_travels(
+            view(), _gizmo.BoxDrag(edged), faces,
+            tuple(_to_screen(view.region, view.region_data, at)),
+            tuple(_to_screen(view.region, view.region_data, goal)))
+        edge_off.append(max(abs(went[i] - want[i]) for i in faces)
+                        if went else None)
+    blind = _gizmo._edge_travels(_NoView(), _gizmo.BoxDrag(edged), (1, 5),
+                                 (0, 0), (40, 40))
+    check("an edge follows the pointer both ways, and one way seen side on",
+          all(off is not None and off < 1e-3 for off in edge_off)
+          and blind is None,
+          f"off by {edge_off}; with no view {blind}")
+
+    # The box alone can be dragged too, its dummy staying where it stands: the
+    # one way to have a box off to one side of its dummy, and 84 of the game's
+    # own stand so. No face may pass the one opposite.
+    def _close(found, wanted):
+        return all(abs(x - y) < 1e-5 for x, y in zip(found, wanted))
+
+    aside = _gizmo.BoxDrag(edged, C.DRAG_BOX)           # 0.4 wide, 0.6 deep
+    aside.drag({1: 0.2, 2: 0.3})
+    wider = (tuple(edged.bbox_min), tuple(edged.bbox_max))
+    stayed = (edged.scale - _DVec((0.4, 0.6, 0.5))).length \
+        + (edged.location - _DVec((0.1, 0.2, 0.9))).length
+    sized = aside.size_now()
+    aside.drag({1: -5.0})
+    flat = edged.bbox_max[0] - edged.bbox_min[0]
+    aside.restore()
+    check("Box Only moves a face of the box and leaves its dummy where it is",
+          _close(wider[0], (-0.5, -1.0, -0.5)) and _close(wider[1], (1.0, 0.5, 0.5))
+          and stayed < 1e-6 and _close(sized, (0.6, 0.9, 0.5))
+          and 0.0 < flat < 1e-3 and not aside.changed(),
+          f"box {wider}, the dummy off by {stayed:.2e}, size {sized}, "
+          f"squeezed to {flat:.2e}")
+
+    # Snapping. The pointer is put on a place and the place found is compared
+    # with the one that is there: a mesh's corner, edge, middle of an edge and
+    # face, and the same of another dummy, which nothing in Blender offers.
+    _snap = ls3d_module("4ds.box_snap")
+    fresh_scene()
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.3))
+    block = bpy.context.object
+    block.name, block.scale = "block", (0.6, 0.4, 0.5)
+    block.rotation_euler = (0.0, 0.0, 0.2)
+    standing = bpy.data.objects.new("standing", None)
+    held_by = bpy.data.objects.new("held_by", None)
+    lone = bpy.data.objects.new("lone", None)
+    for empty in (standing, held_by, lone):
+        bpy.context.collection.objects.link(empty)
+        empty.empty_display_type = "CUBE"
+        empty.ls3d_frame_type = str(C.FRAME_DUMMY)
+        empty.bbox_min, empty.bbox_max = (-0.5,) * 3, (0.5,) * 3
+        empty.empty_display_size = 0.5
+    standing.location, standing.scale = (0.2, 0.9, 0.6), (0.3, 0.3, 0.5)
+    lone.location, lone.scale = (-0.3, -0.2, 1.1), (0.2, 0.2, 0.2)
+    held_by.parent, held_by.scale = lone, (3.0, 3.0, 3.0)
+    bpy.context.view_layer.update()
+
+    class _Shading:
+        type, show_xray = "SOLID", False
+
+    class _Space:
+        type = "STAND_IN"       # visible_get takes only a real view to ask about
+        shading = _Shading()
+        clip_start, clip_end = 0.01, 1000.0
+
+    class _Looking:
+        region = _Region()
+        region_data = _Perspective()
+        space_data = _Space()
+        scene = bpy.context.scene
+        view_layer = bpy.context.view_layer
+        visible_objects = list(bpy.context.visible_objects)
+
+        @staticmethod
+        def evaluated_depsgraph_get():
+            return bpy.context.evaluated_depsgraph_get()
+
+    looking = _Looking()
+    boxes = _gizmo.other_boxes(looking, lone)
+    settings = bpy.context.scene.tool_settings
+    finder = _snap.Finder(looking, lone, boxes, lone.location)
+    eye = looking.region_data.view_matrix.inverted().translation
+
+    def _at(point):
+        return tuple(_to_screen(looking.region, looking.region_data, point))
+
+    def _nearest_corner(obj):
+        """The corner nearest the eye, which nothing of its own can hide."""
+        return min((obj.matrix_world @ _DVec((x, y, z))
+                    for x in (-0.5, 0.5) for y in (-0.5, 0.5)
+                    for z in (-0.5, 0.5)), key=lambda c: (c - eye).length)
+
+    def _find(point, elements, place=(0.0, 0.0, 0.0)):
+        return finder.find(looking, _at(point), _DVec(place), set(elements), 1.0)
+
+    snapped = {}
+    for obj in (block, standing):
+        corner = _nearest_corner(obj)
+        inner = obj.matrix_world.inverted() @ corner
+        mid = obj.matrix_world @ _DVec((inner.x, inner.y, 0.0))
+        off_mid = obj.matrix_world @ _DVec((inner.x, inner.y, 0.2))
+        top = obj.matrix_world @ _DVec((inner.x * 0.4, inner.y * 0.4, 0.5))
+        for what, point, elements, kind in (
+                ("corner", corner, {"VERTEX", "EDGE", "FACE"}, "VERTEX"),
+                ("middle", mid, {"EDGE_MIDPOINT"}, "EDGE_MIDPOINT"),
+                ("edge", off_mid, {"VERTEX", "EDGE", "FACE"}, "EDGE"),
+                ("face", top, {"FACE"}, "FACE"),
+                ("middle of a face", obj.matrix_world @ _DVec((0.0, 0.0, 0.5)),
+                 {"FACE_MIDPOINT"}, "FACE_MIDPOINT")):
+            found = _find(point, elements)
+            snapped[obj.name, what] = (
+                found is not None and found.kind == kind
+                and found.name == obj.name and (found.point - point).length < 1e-3)
+    check("a dummy snaps to the corners, edges and faces of meshes and dummies",
+          all(snapped.values()) and len(snapped) == 10,
+          f"missed {[key for key, ok in snapped.items() if not ok] or 'none'}")
+
+    # What the drag moves is never offered to it: it would chase itself. Nor is
+    # a place something solid hides, unless the view shows through things.
+    far = max((block.matrix_world @ _DVec((x, y, -0.5))
+               for x in (-0.5, 0.5) for y in (-0.5, 0.5)),
+              key=lambda c: (c - eye).length)
+    hidden = _find(far, {"VERTEX"})
+    _Shading.show_xray = True
+    shown = _find(far, {"VERTEX"})
+    _Shading.show_xray = False
+    itself = [_find(_nearest_corner(obj), {"VERTEX"}) for obj in (lone, held_by)]
+    sky = _find(_DVec((1.0, 4.0, 4.0)), {"VERTEX", "EDGE", "FACE"})
+    check("a dummy never snaps to itself, its own children or a hidden corner",
+          hidden is None and itself == [None, None]
+          and shown is not None and (shown.point - far).length < 1e-3
+          and sky is None,
+          f"hidden {hidden}, through it {shown}, itself "
+          f"{[str(i) for i in itself]}, sky {sky}")
+
+    # The header's snap menu says what is snapped to, and means by it what it
+    # means for Move. Each of these was set against Move itself.
+    kept = {name: getattr(settings, name) for name in (
+        "use_snap", "snap_elements", "use_snap_translate",
+        "use_snap_grid_absolute")}
+    settings.snap_elements = {"VERTEX", "GRID"}
+    said = {}
+    for magnet, affected in ((False, True), (True, True), (True, False)):
+        settings.use_snap, settings.use_snap_translate = magnet, affected
+        said[magnet, affected] = tuple(_snap.wanted_kinds(settings, ctrl)
+                                       for ctrl in (False, True))
+    chosen, nothing = {"VERTEX", "GRID"}, set()
+    check("snapping goes by the header: the magnet, Ctrl and what is ticked",
+          said == {(False, True): (nothing, chosen), (True, True): (chosen, nothing),
+                   (True, False): (nothing, {"INCREMENT"})}, f"{said}")
+
+    inside = _find(block.matrix_world @ _DVec((0.0, 0.0, 0.5)), {"VOLUME"})
+    nearest = finder.find(looking, (0.0, 0.0), _DVec((0.2, 0.9, 5.0)),
+                          {"FACE_NEAREST"}, 1.0)
+    floor = _find(_DVec((0.9, 1.2, 0.0)), {"GRID"})
+    depth = (block.matrix_world.inverted() @ inside.point) if inside else None
+    check("a dummy snaps to the inside of a thing, the nearest face and the grid",
+          inside is not None and all(abs(v) < 0.5 - 1e-3 for v in depth)
+          and nearest is not None and nearest.name == "standing"
+          and (nearest.point - _DVec((0.2, 0.9, 0.85))).length < 1e-3
+          and floor is not None
+          and (floor.point - _DVec((1.0, 1.0, 0.0))).length < 1e-6,
+          f"inside {depth}, nearest {nearest and nearest.point}, floor "
+          f"{floor and floor.point}")
+
+    # Steps go from where the drag began, a tenth of one with Shift; Absolute
+    # puts the part itself on the grid instead. Asked of the handle's own code.
+    class _Held:
+        """What a handle knows in the middle of a drag."""
+        faces, finder, landed = (1,), None, None
+
+        def __init__(self):
+            self.drag = _gizmo.BoxDrag(lone)
+            self.start = _gizmo.part_center(lone, self.faces)
+
+    in_hand = _Held()                                   # its face is at -0.2
+    settings.use_snap, settings.use_snap_translate = False, True
+    settings.snap_elements, settings.use_snap_grid_absolute = {"INCREMENT"}, False
+    size = _snap.step_size(looking)
+    went = [_gizmo.LS3D_GT_DummyPart._snap(in_hand, looking, (0, 0), {1: travel},
+                                           ctrl, finer)
+            for travel, ctrl, finer in ((2.3, True, 1.0), (0.23, True, 0.1),
+                                        (2.3, False, 1.0))]
+    settings.use_snap_grid_absolute = True
+    went.append(_gizmo.LS3D_GT_DummyPart._snap(in_hand, looking, (0, 0),
+                                               {1: 2.3}, True, 1.0))
+    for name, value in kept.items():
+        setattr(settings, name, value)
+    check("steps go from where the drag began, or to the grid with Absolute",
+          size == 1.0 and went[2] is None
+          and abs(went[0][1] - 2.0) < 1e-6 and abs(went[1][1] - 0.2) < 1e-6
+          and abs(went[3][1] - 2.2) < 1e-5, f"a step of {size}: {went}")
+
+    # Every handle hears a key held down before it was grabbed, a mirror's and a
+    # joint's as well. Blender tells a handle only of keys pressed afterwards.
+    class _Key:
+        mouse_region_x, mouse_region_y = 0, 0
+
+        def __init__(self, ctrl, shift):
+            self.ctrl, self.shift = ctrl, shift
+
+    class _Pulled:
+        matrix, start_mouse, start_value = None, (0, 0), 0.25
+
+        def __init__(self):
+            self.start_matrix = _Mat.Identity(4)
+
+        def target_set_value(self, _name, value):
+            self.value = value
+
+    pulled = {}
+    true_distance = _gizmo.drag_distance
+    _gizmo.drag_distance = lambda *_args: 2.34
+    try:
+        for ctrl, shift in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            handle = _Pulled()
+            _gizmo.LS3D_GT_DummyHandle.modal(handle, looking, _Key(ctrl, shift),
+                                             set())
+            pulled[ctrl, shift] = round(handle.value, 4)
+    finally:
+        _gizmo.drag_distance = true_distance
+    check("a mirror's and a joint's handles hear a key held before the grab",
+          pulled == {(0, 0): 2.59, (1, 0): 2.25, (0, 1): 0.484, (1, 1): 0.45},
+          f"pulled 2.34 from 0.25: {pulled}")
+
+    # Landing on a place puts the face in it exactly, whatever the dummy hangs
+    # from, and an edge takes both its faces there.
+    landed_off = 0.0
+    lone.rotation_euler = (0.3, 0.2, 0.5)
+    bpy.context.view_layer.update()
+    for obj in (lone, held_by):
+        target = _nearest_corner(block)
+        for faces in ((1,), (4,), (1, 5), (2, 4)):
+            for way in ("resize", "slide"):
+                drag = _gizmo.BoxDrag(obj)
+                travels = {i: drag.travel_to(i, target) for i in faces}
+                # a face cannot be taken past its opposite, only up to it
+                if way == "resize" and any(
+                        drag.size(_gizmo.FACES[i][0]) + t <= 0.01
+                        for i, t in travels.items()):
+                    drag.restore()
+                    continue
+                getattr(drag, way)(travels)
+                bpy.context.view_layer.update()
+                now = _gizmo.BoxDrag(obj)
+                landed_off = max(landed_off, *(abs(now.travel_to(i, target))
+                                               for i in faces))
+                drag.restore()
+                bpy.context.view_layer.update()
+    check("a face or an edge lands exactly on what it snaps to",
+          landed_off < 1e-4, f"off by {landed_off:.2e}")
+
+    # Center on Box puts right a dummy whose box was pulled off to one side. The
+    # box stays where it is seen, so does everything hanging from the dummy, and
+    # what reaches the file is a box centered on its frame.
+    fresh_scene()
+    bpy.ops.mesh.primitive_cube_add(size=1.0)
+    lopsided = bpy.data.objects.new("lopsided", None)
+    bpy.context.collection.objects.link(lopsided)
+    lopsided.empty_display_type = "CUBE"
+    lopsided.ls3d_frame_type = str(C.FRAME_DUMMY)
+    lopsided.bbox_min, lopsided.bbox_max = (-0.5, -0.5, -0.5), (2.5, 0.5, 1.0)
+    lopsided.location, lopsided.scale = (3.0, 1.0, 2.0), (2.0, 1.0, 0.5)
+    lopsided.rotation_euler = (0.2, 0.4, 0.6)
+    plain_child = bpy.data.objects.new("plain_child", None)
+    kept_child = bpy.data.objects.new("kept_child", None)
+    for child in (plain_child, kept_child):
+        bpy.context.collection.objects.link(child)
+        child.empty_display_type = "CUBE"
+        child.ls3d_frame_type = str(C.FRAME_DUMMY)
+        child.bbox_min, child.bbox_max = (-0.5,) * 3, (0.5,) * 3
+        child.parent = lopsided
+        child.location = (0.3, 0.1, -0.2)
+    kept_child.matrix_parent_inverse = _Mat.Translation((1.0, 2.0, 3.0))
+    bpy.context.view_layer.update()
+    _corners = ls3d_module("4ds.viewport")._dummy_box_corners
+    family = (lopsided, plain_child, kept_child)
+    stood = [[_DVec(c) for c in _corners(o)] for o in family]
+    for obj in bpy.context.scene.objects:
+        obj.select_set(obj in family)
+    ran = bpy.ops.ls3d.center_dummy_box()
+    bpy.context.view_layer.update()
+    moved_by = max((_DVec(a) - b).length for o, old in zip(family, stood)
+                   for a, b in zip(_corners(o), old))
+    again = bpy.ops.ls3d.center_dummy_box.poll()
+    path = os.path.join(out_dir, "centered_dummy.4ds")
+    in_file = {}
+    if export_op(path) == {"FINISHED"}:
+        in_file = {f.name: f.dummy for f in read_file(path).frames
+                   if f.dummy is not None}
+    written = in_file.get("lopsided")
+    check("Center on Box centers the frame and nothing is seen to move",
+          ran == {"FINISHED"} and not again and moved_by < 1e-5
+          and _gizmo.is_centered(lopsided) and len(in_file) == 3
+          and written is not None
+          and all(abs(a + b) < 1e-6 for a, b in zip(written.bbox_min, written.bbox_max)),
+          f"{ran}, moved by {moved_by:.2e}, offered again {again}, "
+          f"in the file {(written.bbox_min, written.bbox_max) if written else None}")
 
     # -- Light ---------------------------------------------------------------
     # Forty bytes, read as one blob in the engine's own member order, and not
@@ -3679,130 +4122,6 @@ def run_regressions(models_dir, out_dir):
           f"at rest {tuple(round(c, 2) for c in at_rest.get(odd, ()))}, "
           f"picked {tuple(round(c, 2) for c in picked.get(odd, ()))}")
 
-    # A handle is centered on its face, so dragging any face does move where the
-    # other five are drawn - their faces have new middles. What must not move is
-    # the *value* each one reports, because that is what Blender's drag arithmetic
-    # is built on: shift the number under a handle that is not being dragged and
-    # it jumps the moment you grab it.
-    fresh_scene()
-    dragged = bpy.data.objects.new("dragged", None)
-    bpy.context.collection.objects.link(dragged)
-    dragged.empty_display_type = "CUBE"
-    dragged.ls3d_frame_type = str(C.FRAME_DUMMY)
-    dragged.bbox_min, dragged.bbox_max = (-1.0, -2.0, -3.0), (4.0, 5.0, 6.0)
-    bpy.context.view_layer.objects.active = dragged
-    bpy.context.view_layer.update()
-
-    disturbed, off_face = [], []
-    for index in range(6):
-        before = [round(_gizmo.face_offset(dragged, i), 4) for i in range(6)]
-        _gizmo.set_face_offset(dragged, index,
-                               _gizmo.face_offset(dragged, index) + 2.0)
-        bpy.context.view_layer.update()
-        after = [round(_gizmo.face_offset(dragged, i), 4) for i in range(6)]
-        moved = [i for i in range(6) if before[i] != after[i]]
-        if moved != [index]:
-            disturbed.append((index, moved))
-        # and every handle is still on the middle of its own face
-        low, high = _dummy_box(dragged)
-        for i, (axis, sign) in enumerate(_gizmo.FACES):
-            at = _gizmo.handle_matrix(dragged, i).translation
-            center = [(low[a] + high[a]) * 0.5 for a in range(3)]
-            center[axis] = (high if sign > 0 else low)[axis]
-            if (at - dragged.matrix_world @ _Vector(center)).length > 1e-4:
-                off_face.append((index, i))
-    check("dragging one face leaves every other handle's value alone",
-          not disturbed and not off_face,
-          "each drag moved only its own value, and all six stayed centered"
-          if not disturbed and not off_face
-          else f"values disturbed {disturbed}, handles off their faces {off_face}")
-
-    # The maths above is reachable from a test; the gizmo group's own hooks are
-    # not, because a real one needs a 3D region. So they are run against a stand
-    # in - which is the point: a name that went missing inside setup or
-    # draw_prepare used to surface only as a traceback in someone's console.
-    fresh_scene()
-    hooked = bpy.data.objects.new("hooked", None)
-    bpy.context.collection.objects.link(hooked)
-    hooked.empty_display_type = "CUBE"
-    hooked.ls3d_frame_type = str(C.FRAME_DUMMY)
-    hooked.bbox_min, hooked.bbox_max = (-1.0, -2.0, -3.0), (4.0, 5.0, 6.0)
-    bpy.context.view_layer.objects.active = hooked
-    hooked.select_set(True)
-    bpy.context.view_layer.update()
-
-    class _StandInGizmo:
-        is_modal = False        # the real one reports whether it is being dragged
-
-        def target_set_prop(self, _name, target, prop):
-            self.target = (target, prop)
-
-    class _StandInGizmos:
-        def __init__(self):
-            self.made = []
-
-        def new(self, name):
-            gizmo = _StandInGizmo()
-            self.made.append((name, gizmo))
-            return gizmo
-
-        def clear(self):
-            self.made.clear()
-
-    group_body = {k: v for k, v in
-                  _gizmo.LS3D_GGT_DummyBox.__dict__.items()
-                  if not k.startswith("bl_")}
-    group = type("G", (), group_body)()
-    group.gizmos = _StandInGizmos()
-
-    hooks_ran, complaint = True, ""
-    try:
-        group.setup(bpy.context)
-        group.draw_prepare(bpy.context)
-    except Exception as exc:                                  # noqa: BLE001
-        hooks_ran, complaint = False, f"{type(exc).__name__}: {exc}"
-
-    built = [name for name, _g in group.gizmos.made]
-    placed = all(hasattr(g, "matrix_basis") for _n, g in group.gizmos.made)
-    # Each handle drags a real property rather than a pair of handlers, the way
-    # Blender's own gizmo template does: a handler-bound target is read
-    # differently once a drag is running.
-    wired = all(getattr(g, "target", (None, None))[0] is hooked
-                for _n, g in group.gizmos.made)
-    # ... and each one reaches its own face, not the last index of the loop
-    reads = sorted(round(getattr(hooked, g.target[1]), 3)
-                   for _n, g in group.gizmos.made) if wired else []
-
-    # And the group is configured the way Blender's own arrow template is:
-    # anything extra there is what drew the dragged handle twice.
-    options = _gizmo.LS3D_GGT_DummyBox.bl_options
-    check("the gizmo group's own hooks run without tripping over a name",
-          hooks_ran and len(built) == 6
-          and set(built) == {_gizmo.LS3D_GT_DummyHandle.bl_idname}
-          and placed and wired
-          and reads == sorted([1.0, 4.0, 2.0, 5.0, 3.0, 6.0])
-          and options == {"3D", "PERSISTENT"}
-          # ours is the only drawing there is, so it keeps drawing through a
-          # drag rather than leaving the face bare
-          and all(getattr(g, "use_draw_modal", False)
-                  for _n, g in group.gizmos.made),
-          complaint or f"{len(built)} handle(s) built, matrices set {placed}, "
-                       f"handlers wired {wired}, offsets {reads}, "
-                       f"options {sorted(options)}")
-
-    # The drag is ours now, so its guard is worth pinning down: with nothing
-    # to project through there is no honest answer for how far the pointer
-    # moved along the axis, and the handle must hold still rather than leap.
-    class _NoView:
-        region = None
-        region_data = None
-
-    from mathutils import Matrix as _Mat
-    held = _gizmo.drag_distance(_NoView(), _Mat.Identity(4), (0, 0), (40, 40))
-    check("a drag with nothing to project through moves nothing",
-          held is None,
-          f"got {held!r} instead of None")
-
     # It is a dummy's gizmo, not every empty's.
     fresh_scene()
     boxed = bpy.data.objects.new("boxed", None)
@@ -4722,8 +5041,9 @@ def run_regressions(models_dir, out_dir):
     heard = []
     original_warn = report_module.Report.warn
 
+    # The advice is the warning's fix, shown under it, so both are heard.
     def _hear(self, message, fix=None):
-        heard.append(message)
+        heard.append(f"{message} {fix or ''}")
         return original_warn(self, message, fix)
 
     report_module.Report.warn = _hear
@@ -4963,7 +5283,14 @@ def run_regressions(models_dir, out_dir):
     projected = bpy.data.materials.new("PROJECTED.BMP")
     # A projector paints the material's diffuse texture and nothing else, so a
     # material without one is a warning rather than a working setup.
-    projected.ls3d_diffuse_tex = bpy.data.images.new("PROJECTED.BMP", 4, 4)
+    # A picture from the texture folder: one made in Blender and never saved
+    # has no file for the game to load, and the export rightly says so.
+    _maps = io_mafia_toolkit.get_preferences().textures_path
+    _picture = next((name for name in sorted(os.listdir(_maps))
+                     if name.lower().endswith(".bmp")), None) if _maps else None
+    projected.ls3d_diffuse_tex = (
+        bpy.data.images.load(os.path.join(_maps, _picture)) if _picture
+        else bpy.data.images.new("PROJECTED.BMP", 4, 4))
     projected.ls3d_flag_diffuse_enable = True
     bpy.context.object.ls3d_projector_material = projected
     bpy.ops.ls3d.add_light()
@@ -6268,11 +6595,12 @@ def run_regressions(models_dir, out_dir):
     motion_io = ls3d_module("tck.io")
 
     # 81 of the game's animations put two keys on one frame. An fcurve cannot
-    # hold both and neither can the game - its search steps over the earlier of
-    # a pair - so the later one is what survives.
+    # hold both. The game moves toward the earlier of a pair and jumps to the
+    # later on that frame, so the later one, which it plays from there on, is
+    # what survives.
     kept, dropped = anim_io.without_duplicate_frames(
         [(0, "a"), (0, "b"), (5, "c"), (9, "d"), (9, "e")])
-    check("two keys on one frame collapse to the one the game plays",
+    check("two keys on one frame collapse to the one the game plays from it on",
           kept == [(0, "b"), (5, "c"), (9, "e")] and dropped == 2,
           f"kept {kept}, dropped {dropped}")
 
@@ -8749,7 +9077,7 @@ def run_regressions(models_dir, out_dir):
         huge, lambda message, fix=None: refused.append(message),
         lambda *a, **k: None)
     check("a shadow is checked against what the game will read",
-          any("single byte" in m for m in refused)
+          any("up to 255 letters" in m for m in refused)
           and any("outside its own" in m for m in refused),
           f"refused {[m[:48] for m in refused]}")
 
@@ -13454,6 +13782,4547 @@ def run_regressions(models_dir, out_dir):
           f"{preset_boxes} boxes, numbers {numbers}")
 
 
+def run_message_checks(models_dir, out_dir):
+    """What the export says names the real cause and the real fix.
+
+    Each case here once went out with a message that pointed somewhere else,
+    or with none: a character whose Armature modifier held every vertex back,
+    weights painted on a 3ds Max Biped, shape keys on a plain mesh, a texture
+    packed in the .blend, and a posed neck turned by its Track To.
+    """
+    import contextlib
+    import io as _io
+
+    print("\n=== export messages ===")
+
+    def heard(call):
+        buffer = _io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            outcome = call()
+        return outcome, buffer.getvalue()
+
+    def fix_after(text, message):
+        """The "To fix" line printed straight after the line holding *message*."""
+        lines = text.splitlines()
+        for at, line in enumerate(lines[:-1]):
+            if message in line and "To fix:" in lines[at + 1]:
+                return lines[at + 1]
+        return None
+
+    tommy = os.path.join(models_dir, "Tommy.4ds")
+    if not os.path.isfile(tommy):
+        check("export messages (Tommy.4ds is needed)", False, tommy)
+        return
+
+    def character():
+        fresh_scene()
+        import_op(tommy)
+        skin = next(o for o in bpy.context.scene.objects
+                    if o.type == "MESH" and int(o.visual_type) in (2, 3))
+        armature = next(o for o in bpy.context.scene.objects
+                        if o.type == "ARMATURE")
+        modifier = next(m for m in skin.modifiers if m.type == "ARMATURE")
+        return skin, armature, modifier
+
+    # The modifier's Vertex Group naming an empty group with Invert off holds
+    # every vertex back from the joints. Over painted weights the export used
+    # to give one error per vertex, all saying to press Fix Weights - which
+    # refuses to work that way round; with nothing painted it said it had
+    # made weights from the influence boxes, and the body went out rigid.
+    skin, armature, modifier = character()
+    held = skin.vertex_groups.new(name="held_back")
+    modifier.vertex_group = held.name
+    modifier.invert_vertex_group = False
+    painted, said = heard(lambda: export_op(os.path.join(out_dir, "held.4ds")))
+    errors = [line for line in said.splitlines() if "ERROR:" in line]
+    fix = fix_after(said, "with Invert off") or ""
+    check("painted weights under an Armature modifier holding every vertex "
+          "back are refused once, naming the field",
+          painted == {"CANCELLED"} and len(errors) == 1
+          and "names 'held_back' with Invert off" in errors[0]
+          and "it holds no vertices at all" in errors[0]
+          and "Clear the Vertex Group field" in fix
+          and "Fix Weights" not in said,
+          f"export {painted}, {len(errors)} error(s): "
+          f"{[e[:120] for e in errors[:2]]}, fix {fix[:80]!r}")
+
+    for group in list(skin.vertex_groups):
+        if group.name in armature.data.bones:
+            skin.vertex_groups.remove(group)
+    rigid, said = heard(lambda: export_op(os.path.join(out_dir, "rigid.4ds")))
+    warned = ("binds no vertex to a joint" in said
+              and "names the vertex group 'held_back'" in said
+              and "which holds no vertices" in said)
+    fix = fix_after(said, "binds no vertex to a joint") or ""
+    check("a character with nothing painted whose Armature modifier holds "
+          "every vertex back is warned about, with the field to clear",
+          rigid == {"FINISHED"} and warned
+          and "Clear the Vertex Group field" in fix
+          and "weighted from the influence boxes" not in said,
+          f"export {rigid}, warned {warned}, fix {fix[:80]!r}; "
+          f"{[l[:120] for l in said.splitlines() if 'ERROR:' in l][:2]}")
+
+    # Weights painted on a 3ds Max Biped keep the Biped's bone names.
+    skin, armature, modifier = character()
+    elbow = skin.vertex_groups.get("l_elbow")
+    renamed = elbow is not None
+    if renamed:
+        elbow.name = "Bip01 L Forearm"
+    _outcome, said = heard(lambda: export_op(os.path.join(out_dir, "biped.4ds")))
+    fix = fix_after(said, "3ds Max Biped") or ""
+    check("vertex groups with 3ds Max Biped names are named as such, with the "
+          "joint each belongs on",
+          renamed and "named like the bones of a 3ds Max Biped" in said
+          and "'Bip01 L Forearm' to 'l_elbow'" in fix,
+          f"renamed {renamed}, fix {fix[:120]!r}")
+
+    # A posed skeleton's joints are written without what a constraint adds,
+    # so the mesh they bend has to be read without it as well.
+    _types = ls3d_module("4ds.codec.document")
+
+    def skin_vertices(path):
+        doc = _types.read_file(path)
+        frame = next(f for f in doc.frames if f.skin is not None)
+        return [v.position for v in frame.geometry.lods[0].vertices]
+
+    skin, armature, modifier = character()
+    # A morph's targets are shaped at rest, so a posed morph is refused on
+    # its own account: the body is made a plain Single Mesh first.
+    skin.shape_key_clear()
+    skin.ls3d_morph_groups.clear()
+    skin.visual_type = str(C.VISUAL_SINGLEMESH)
+    pose_bone = armature.pose.bones.get("back1")
+    neck = armature.pose.bones.get("neck")
+    aim = bpy.data.objects.new("aim", None)
+    bpy.context.scene.collection.objects.link(aim)
+    aim.location = (2.0, 0.0, 1.0)
+    for owner in (o for o in armature.pose.bones):
+        for constraint in owner.constraints:
+            constraint.mute = True
+    turned = neck.constraints.new("TRACK_TO")
+    turned.target = aim
+    pose_bone.rotation_mode = "XYZ"
+    pose_bone.rotation_euler = (0.2, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    with_constraint = os.path.join(out_dir, "posed_aimed.4ds")
+    without = os.path.join(out_dir, "posed_plain.4ds")
+    first = export_op(with_constraint)
+    turned.mute = True
+    bpy.context.view_layer.update()
+    second = export_op(without)
+    same = (first == second == {"FINISHED"}
+            and skin_vertices(with_constraint) == skin_vertices(without))
+    turned.mute = False
+
+    def viewport_body():
+        bpy.context.view_layer.update()
+        evaluated = skin.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        return [tuple(v.co) for v in evaluated.data.vertices]
+
+    # The constraint has to turn the body in the viewport, or the comparison
+    # above proves nothing.
+    shown_turned = viewport_body()
+    turned.mute = True
+    moved = viewport_body() != shown_turned
+    turned.mute = False
+    check("a posed character's mesh is written without its bone constraints, "
+          "like its joints",
+          same and moved and not turned.mute,
+          f"exports {first} {second}, same vertices {same}, the constraint "
+          f"turns the body in the viewport {moved}")
+
+    # Shape keys on a visual that holds none.
+    fresh_scene()
+    bpy.ops.mesh.primitive_plane_add()
+    plain = bpy.context.object
+    plain.name = "plain"
+    plain.shape_key_add(name="Basis")
+    plain.shape_key_add(name="Blink")
+    _outcome, said = heard(lambda: export_op(os.path.join(out_dir, "keys.4ds")))
+    check("shape keys on a mesh that cannot hold them are said to be left out",
+          "'plain' has 1 shape key(s), but its visual type, Object, holds none"
+          in said and "set its visual type to Morph"
+          in (fix_after(said, "shape key(s)") or ""),
+          said[-300:])
+
+    # A packed texture is not in the game's maps folder.
+    fresh_scene()
+    bpy.ops.mesh.primitive_plane_add()
+    pack_dir = os.path.join(out_dir, "pack_source")
+    os.makedirs(pack_dir, exist_ok=True)
+    source = bpy.data.images.new("PACKED.BMP", 4, 4)
+    source.filepath_raw = os.path.join(pack_dir, "PACKED.BMP")
+    source.file_format = "BMP"
+    source.save()
+    bpy.data.images.remove(source)
+    image = bpy.data.images.load(os.path.join(pack_dir, "PACKED.BMP"))
+    image.pack()
+    os.remove(os.path.join(pack_dir, "PACKED.BMP"))
+    material = bpy.data.materials.new("packed")
+    material.ls3d_material_flags = _to_signed(C.MTL_DIFFUSE_ENABLE)
+    material.ls3d_diffuse_tex = image
+    bpy.context.object.data.materials.append(material)
+    _outcome, said = heard(lambda: export_op(os.path.join(out_dir, "packed.4ds")))
+    check("a texture packed in the .blend is said to be packed",
+          "'PACKED.BMP' is packed inside the .blend file" in said
+          and "maps folder" in (fix_after(said, "is packed inside") or ""),
+          said[-300:])
+
+    # With no texture folder to look in, every image of an imported model
+    # points nowhere: that is said once, listing them, not once apiece.
+    real_preferences = io_mafia_toolkit.get_preferences
+
+    class _NoFolder:
+        textures_path = ""
+
+        def __getattr__(self, name):
+            return getattr(real_preferences(), name)
+
+    io_mafia_toolkit.get_preferences = lambda: _NoFolder()
+    try:
+        fresh_scene()
+        import_op(tommy)
+        _outcome, said = heard(
+            lambda: export_op(os.path.join(out_dir, "no_folder.4ds")))
+    finally:
+        io_mafia_toolkit.get_preferences = real_preferences
+    texture_lines = [line for line in said.splitlines()
+                     if "WARNING:" in line and "texture" in line]
+    check("textures that cannot be checked for want of a texture folder are "
+          "said once, together",
+          len(texture_lines) == 1
+          and "no texture folder is set" in texture_lines[0]
+          and "TOMMY1.BMP" in texture_lines[0],
+          [line[:140] for line in texture_lines[:3]])
+
+    # A face group naming a material the file lacks is what a mesh whose
+    # triangle count did not fit looks like; reading it says so.
+    fresh_scene()
+    bpy.ops.mesh.primitive_plane_add()
+    bpy.context.object.data.materials.append(bpy.data.materials.new("only"))
+    plane = os.path.join(out_dir, "material_ids.4ds")
+    export_op(plane)
+    doc = _types.read_file(plane)
+    frame = next(f for f in doc.frames if f.geometry is not None)
+    beyond = len(doc.materials) + 1
+    frame.geometry.lods[0].face_groups[0].material_id = beyond
+    damaged = os.path.join(out_dir, "material_ids_damaged.4ds")
+    _types.write_file(doc, damaged)
+    try:
+        _types.read_file(damaged)
+        refused = "read"
+    except Exception as exc:                                    # noqa: BLE001
+        refused = str(exc)
+    check("reading a face group that names a material the file lacks says so",
+          f"names material {beyond}, and the file has only {beyond - 1}"
+          in refused
+          and "65,535 triangles of one material" in refused,
+          refused[:200])
+
+
+def run_animation_checks(models_dir, out_dir):
+    """The animation package's messages, refusals and the travel's facing.
+
+    Each check names the item it guards. Every one of them failed before the
+    change it guards and passes after it.
+    """
+    import contextlib
+    import io as _io
+
+    report_module = ls3d_module("common.report")
+    anim_io = ls3d_module("5ds.io")
+    anim_codec = ls3d_module("5ds.codec")
+    track_codec = ls3d_module("tck.codec")
+    motion_io = ls3d_module("tck.io")
+
+    work = os.path.join(out_dir, "animation_checks")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    tommy = os.path.join(models_dir, "Tommy.4ds")
+    anims = os.path.join(os.path.dirname(models_dir), "anims")
+
+    def run(call):
+        """``(outcome, console text, report)``; a traceback is an outcome."""
+        buffer = _io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            try:
+                outcome = call()
+            except RuntimeError as exc:                     # noqa: BLE001
+                outcome = f"raised {type(exc).__name__}"
+        return outcome, buffer.getvalue(), report_module._active
+
+    def lines_of(text, level):
+        return [line for line in text.splitlines()
+                if f"] {level}: " in line]
+
+    def fixed(text, needle):
+        """Whether the line naming *needle* is followed by its own fix."""
+        rows = text.splitlines()
+        for index, line in enumerate(rows):
+            if needle in line and ("ERROR: " in line or "WARNING: " in line):
+                return (index + 1 < len(rows)
+                        and "To fix: " in rows[index + 1])
+        return False
+
+    def on_25():
+        scene = bpy.context.scene
+        scene.render.fps = 25
+        scene.render.fps_base = 1.0
+
+    def tommy_keyed(frames, turns=(0.0, 0.1, 0.2), end=20):
+        """Tommy with 'l_elbow' turned about X on *frames*."""
+        fresh_scene()
+        on_25()
+        import_op(tommy)
+        scene = bpy.context.scene
+        scene.frame_start, scene.frame_end = 0, end
+        armature = bpy.data.objects["base_Armature"]
+        elbow = armature.pose.bones["l_elbow"]
+        elbow.rotation_mode = "QUATERNION"
+        from mathutils import Quaternion as _Q
+        for frame, angle in zip(frames, turns):
+            elbow.rotation_quaternion = _Q((1.0, 0.0, 0.0), angle)
+            elbow.keyframe_insert("rotation_quaternion", frame=frame)
+        return armature
+
+    def movement_empty(name="_TRACK_"):
+        bpy.ops.object.empty_add()
+        empty = bpy.context.object
+        empty.name = name
+        empty.ls3d_is_motion_track = True
+        empty.location = (0.0, 0.0, 0.0)
+        empty.keyframe_insert("location", frame=0)
+        empty.location = (0.0, 2.0, 0.0)
+        empty.keyframe_insert("location", frame=20)
+        return empty
+
+    # A4: Write Its Animation refuses the whole export, the model included,
+    # when the animation cannot be written - and Check Animation says the same.
+    tommy_keyed((0, 10, 20))
+    movement_empty()
+    model_path = os.path.join(work, "popup_motion.4ds")
+    outcome, text, _report = run(lambda: getattr(bpy.ops.export_scene, "4ds")(
+        filepath=model_path, write_animation=True))
+    checked, check_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    parenting = "is not under the movement track '_TRACK_'"
+    check("A4: a refused animation leaves no model written beside it",
+          outcome == {"CANCELLED"} and not os.path.exists(model_path)
+          and parenting in text and "(nothing was written)" in text
+          and fixed(text, parenting),
+          f"export {outcome}, model written {os.path.exists(model_path)}, "
+          f"names the parenting {parenting in text}")
+    check("A4: Check Animation refuses a model not under its movement track",
+          checked == {"CANCELLED"} and parenting in check_text
+          and "Check FAILED" in check_text,
+          f"check {checked}, names the parenting {parenting in check_text}")
+
+    # A4: the animation can still fail to be written once the model is - here
+    # because a folder stands where the .5ds would go - and the title says so.
+    armature = bpy.data.objects["base_Armature"]
+    armature.parent = bpy.data.objects["_TRACK_"]
+    bpy.context.scene.ls3d_animated_object_count = 1
+    blocked = os.path.join(work, "blocked.4ds")
+    os.makedirs(os.path.join(work, "blocked.5ds"))
+    outcome, text, _report = run(lambda: getattr(bpy.ops.export_scene, "4ds")(
+        filepath=blocked, write_animation=True))
+    check("A4: a model written without its animation is titled as failed",
+          outcome == {"CANCELLED"} and os.path.isfile(blocked)
+          and "was written, its animation was not" in text
+          and "says it has 1 animated object(s)" in text
+          and fixed(text, "says it has 1 animated object(s)"),
+          f"export {outcome}, model written {os.path.isfile(blocked)}")
+
+    # A5: a movement track turned with Euler keys keeps its facing, exactly as
+    # Blender shows it, and a scaled one is said.
+    armature = tommy_keyed((0, 10, 20))
+    track = movement_empty()
+    track.rotation_mode = "XYZ"
+    track.rotation_euler = (0.0, 0.0, 0.0)
+    track.keyframe_insert("rotation_euler", frame=0)
+    track.rotation_euler = (0.0, 0.0, 1.0)
+    track.keyframe_insert("rotation_euler", frame=20)
+    track.scale = (2.0, 2.0, 2.0)
+    armature.parent = track
+    checked, check_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    euler_path = os.path.join(work, "motion_scaled.5ds")
+    outcome, text, _report = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=euler_path))
+    tck_path = os.path.join(work, "motion_scaled.tck")
+    written = (track_codec.read_track_file(tck_path)
+               if os.path.isfile(tck_path) else None)
+    facings = len(written.directions) if written else 0
+    last = tuple(written.directions[-1]) if facings else None
+    wanted = (-math.sin(1.0), 0.0, math.cos(1.0))      # file axes: Y and Z swap
+    close = last is not None and all(abs(a - b) < 1e-5
+                                     for a, b in zip(last, wanted))
+    check("A5: Euler turns of the movement track become its facing",
+          outcome == {"FINISHED"} and written is not None
+          and facings == len(written.positions) == 41 and close,
+          f"export {outcome}, {facings} facing(s) for "
+          f"{len(written.positions) if written else 0} position(s), last "
+          f"{last} against {wanted}")
+    scaled = "The movement track '_TRACK_' is scaled (2, 2, 2)"
+    check("A5: a scaled movement track is warned of, with a fix, by both",
+          scaled in check_text and scaled in text and fixed(text, scaled)
+          and checked == {"FINISHED"},
+          f"check {checked} says it {scaled in check_text}, export says it "
+          f"{scaled in text}")
+
+    # A34: a key between whole frames is said, by Check Animation and export.
+    tommy_keyed((0, 10.5, 20))
+    checked, check_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    outcome, text, _report = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=os.path.join(work, "fraction.5ds")))
+    between = "Track 'l_elbow' has a rotation key at frame 10.5"
+    check("A34: a key between whole frames is warned of in both",
+          between in check_text and between in text
+          and "written at frame 10" in text and fixed(text, between),
+          f"check says it {between in check_text}, export {outcome} says it "
+          f"{between in text}")
+
+    # B18: two keys between frames that land on one are said as merged.
+    fresh_scene()
+    on_25()
+    bpy.context.scene.frame_start, bpy.context.scene.frame_end = 0, 20
+    bpy.ops.object.empty_add()
+    door = bpy.context.object
+    door.name = "door"
+    for frame, x in ((0, 0.0), (10.2, 1.0), (10.4, 5.0), (20, 6.0)):
+        door.location = (x, 0.0, 0.0)
+        door.keyframe_insert("location", index=0, frame=frame)
+    for point in anim_io.curve(anim_io.channelbag(door), "location",
+                               0).keyframe_points:
+        point.interpolation = "LINEAR"
+    checked, check_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    merged = "Track 'door' has position keys at frames 10.2 and 10.4"
+    check("B18: keys merged onto one whole frame are named",
+          merged in check_text and "become one key" in check_text
+          and fixed(check_text, merged),
+          f"check {checked}: {lines_of(check_text, 'WARNING')[:2]}")
+
+    # A35: a damaged or wrong .5ds is said in words, with the right fix.
+    with open(os.path.join(anims, "!!!Dite001.5DS"), "rb") as handle:
+        head = handle.read(30)
+    cut = os.path.join(work, "trunc30.5ds")
+    with open(cut, "wb") as handle:
+        handle.write(head)
+    fresh_scene()
+    outcome, text, _report = run(lambda: getattr(bpy.ops.import_scene, "5ds")(
+        filepath=cut))
+    damage = "'trunc30.5ds' ends before the animation does"
+    check("A35: a .5ds cut short is said as damage, with no traceback",
+          outcome == {"CANCELLED"} and damage in text and fixed(text, damage)
+          and "Traceback" not in text and work not in text
+          and "version 20" not in text,
+          f"import {outcome}: {lines_of(text, 'ERROR')}")
+    model_as = os.path.join(work, "tommy_as.5ds")
+    shutil.copyfile(tommy, model_as)
+    outcome, text, _report = run(lambda: getattr(bpy.ops.import_scene, "5ds")(
+        filepath=model_as))
+    other = ("'tommy_as.5ds' is not an animation: it starts the way a 4DS "
+             "model does.")
+    check("A35: a model with a .5ds name is said to be a model",
+          outcome == {"CANCELLED"} and other in text
+          and "File > Import > 4DS Mafia Model (.4ds)" in text
+          and work not in text,
+          f"import {outcome}: {lines_of(text, 'ERROR')}")
+
+    # A37: a .tck imported on its own that cannot be used is an error, fixed.
+    short = os.path.join(work, "trunc.tck")
+    with open(short, "wb") as handle:
+        handle.write(b"\x04\x00\x00\x00\x00\x00")
+    fresh_scene()
+    outcome, text, report = run(lambda: bpy.ops.import_scene.tck(
+        filepath=short))
+    too_short = "'trunc.tck' is too short to be a movement track"
+    check("A37: a .tck cut short is refused as an error with a fix",
+          outcome == {"CANCELLED"} and report.error_count == 1
+          and fixed(text, too_short) and work not in text,
+          f"import {outcome}, errors {report.error_count}: "
+          f"{lines_of(text, 'ERROR') + lines_of(text, 'WARNING')}")
+    outcome, text, report = run(lambda: bpy.ops.import_scene.tck(
+        filepath=os.path.join(anims, "!!!Dite001.tck")))
+    nowhere = "There is nothing in the scene for the movement track to move"
+    check("A37: a .tck with nothing to move is refused as an error with a fix",
+          outcome == {"CANCELLED"} and report.error_count == 1
+          and fixed(text, nowhere),
+          f"import {outcome}, errors {report.error_count}: "
+          f"{lines_of(text, 'ERROR') + lines_of(text, 'WARNING')}")
+
+    # A38 / B43: a key before frame 0 names its frame and carries a fix.
+    tommy_keyed((-5, 10, 20))
+    checked, check_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    early = "Track 'l_elbow' has a rotation key at frame -5"
+    check("A38: a key before the start names its frame and has a fix",
+          checked == {"CANCELLED"} and fixed(check_text, early),
+          f"check {checked}: {lines_of(check_text, 'ERROR')}")
+
+    # A38: one length refusal, worded the same by Check Animation and export.
+    tommy_keyed((0, 10, 20), end=70000)
+    checked, check_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    outcome, text, _report = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=os.path.join(work, "long.5ds")))
+    long_check = [l.split("ERROR: ", 1)[1] for l in lines_of(check_text, "ERROR")]
+    long_export = [l.split("ERROR: ", 1)[1] for l in lines_of(text, "ERROR")]
+    check("A38: the length refusal is one message, with a fix, in both",
+          checked == {"CANCELLED"} and outcome == {"CANCELLED"}
+          and long_check == long_export and len(long_check) == 1
+          and "70,000" in long_check[0]
+          and fixed(text, "70,000"),
+          f"check {long_check}, export {long_export}")
+
+    # A39: keys past the end are one warning, the same in both.
+    tommy_keyed((0, 10, 20), end=10)
+    checked, check_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    outcome, text, _report = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=os.path.join(work, "past.5ds")))
+    past_check = [l.split("WARNING: ", 1)[1]
+                  for l in lines_of(check_text, "WARNING")
+                  if "never play" in l or "tail" in l]
+    past_export = [l.split("WARNING: ", 1)[1] for l in lines_of(text, "WARNING")
+                   if "never play" in l or "tail" in l]
+    check("A39: keys past the end are one warning, the same in both",
+          len(past_export) == 1 and past_check == past_export
+          and "up to frame 20, past frame 10" in past_export[0]
+          and fixed(text, "never play"),
+          f"check {past_check}, export {past_export}")
+
+    # B19: a cue the file cannot hold is refused before anything is written.
+    fresh_scene()
+    on_25()
+    bpy.context.scene.frame_start, bpy.context.scene.frame_end = 0, 10
+    bpy.ops.ls3d.add_dummy()
+    notifier = bpy.context.object
+    notifier.name = anim_codec.NOTIFY_TRACK
+    anim_io.ensure_note_slots(notifier)
+    anim_io.write_note_cues(anim_io.channelbag(notifier, create=True),
+                            [(1, 70000), (5, 1), (9, 2)])
+    checked, check_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    cue_model = os.path.join(work, "cue_model.4ds")
+    outcome, text, _report = run(lambda: getattr(bpy.ops.export_scene, "4ds")(
+        filepath=cue_model, write_animation=True))
+    cue = "Track 'notify' has an event cue of 70,000 at frame 1"
+    check("B19: a cue past 65,535 is refused by Check and by the export",
+          checked == {"CANCELLED"} and fixed(check_text, cue)
+          and outcome == {"CANCELLED"} and cue in text
+          and not os.path.exists(cue_model)
+          and not os.path.exists(os.path.splitext(cue_model)[0] + ".5ds")
+          and "Traceback" not in text,
+          f"check {checked}, export {outcome}, model written "
+          f"{os.path.exists(cue_model)}")
+
+    # B44: kinds of key the game does not know are said in words, with a fix.
+    odd = anim_codec.Track(name="door")
+    odd.positions = [(0, (0.0, 0.0, 0.0)), (10, (1.0, 0.0, 0.0))]
+    odd.forced_flags = anim_codec.KEY_FLAGS | (1 << 12)
+    heard = []
+    anim_codec.validate_animation(
+        anim_codec.Animation(end_frame=10, tracks=[odd]),
+        lambda message, fix=None: heard.append((message, fix)),
+        lambda message, fix=None: None)
+    unknown = [pair for pair in heard if "does not know" in pair[0]]
+    check("B44: kinds of key the game does not know are said in words",
+          len(unknown) == 1 and "0x" not in unknown[0][0]
+          and not re.search(r"\b[0-9A-F]{4,}\b", unknown[0][0])
+          and unknown[0][1] and "Automatic Key Flags" in unknown[0][1],
+          f"{unknown}")
+
+    # A31: a frame type the empty's shape no longer offers is an error with a
+    # fix, in the report, and a light turned into a flare says why.
+    fresh_scene()
+    bpy.ops.object.empty_add(type="PLAIN_AXES")
+    marker = bpy.context.object
+    marker.name = "marker"
+    marker.ls3d_frame_type = str(C.FRAME_SHADOW)
+    marker.empty_display_type = "CUBE"
+    checked, check_text, report = run(lambda: bpy.ops.ls3d.check_scene())
+    stale = "'marker' has a frame type its shape no longer offers"
+    check("A31: a frame type the shape no longer offers is a reported error",
+          checked == {"CANCELLED"} and report.error_count == 1
+          and fixed(check_text, stale) and "Plain Axes" in check_text
+          and "a Dummy" in check_text
+          and "invalid literal" not in check_text,
+          f"check {checked}, errors {report.error_count}: "
+          f"{lines_of(check_text, 'ERROR')}")
+    outcome, text, report = run(lambda: export_op(
+        os.path.join(work, "stale.4ds")))
+    check("A31: the export reports it the same way",
+          outcome == {"CANCELLED"} and report.error_count == 1
+          and fixed(text, stale),
+          f"export {outcome}, errors {report.error_count}")
+    fresh_scene()
+    bpy.ops.object.empty_add(type="CONE")
+    lamp = bpy.context.object
+    lamp.name = "light"
+    lamp.ls3d_frame_type = str(C.FRAME_LIGHT)
+    lamp.empty_display_type = "SPHERE"
+    checked, check_text, report = run(lambda: bpy.ops.ls3d.check_scene())
+    flare = "'light' is drawn as a Sphere, which makes it a lens flare"
+    check("A31: a light turned into a flare is told why it is one",
+          checked == {"CANCELLED"} and fixed(check_text, flare)
+          and "Display As back to Cone" in check_text,
+          f"check {checked}: {lines_of(check_text, 'ERROR')}")
+
+    # A6: the LOD distance tooltip says what the number is.
+    tooltip = bpy.types.Object.bl_rna.properties[
+        "ls3d_lod_distance_m"].description
+    check("A6: the LOD distance tooltip says how far a level is drawn",
+          "drawn" in tooltip and "0 means it is drawn at any distance"
+          in tooltip and "switches" not in tooltip, tooltip)
+
+    # A22: Sector picked and taken back turns the faces back out.
+    fresh_scene()
+    bpy.ops.mesh.primitive_cube_add()
+    crate = bpy.context.object
+    crate.name = "crate"
+
+    def left_normal():
+        for polygon in crate.data.polygons:
+            if polygon.center.x < -0.9:
+                return tuple(round(v, 3) for v in polygon.normal)
+        return None
+
+    before = left_normal()
+    crate.ls3d_frame_type = str(C.FRAME_SECTOR)
+    as_sector = left_normal()
+    _o, flip_text, _r = run(lambda: setattr(crate, "ls3d_frame_type",
+                                            str(C.FRAME_VISUAL)))
+    after = left_normal()
+    check("A22: taking Sector back turns the faces back outward",
+          before == (-1.0, 0.0, 0.0) and as_sector == (1.0, 0.0, 0.0)
+          and after == (-1.0, 0.0, 0.0)
+          and "turned back outward" in flip_text,
+          f"normal at x=-1: {before} -> sector {as_sector} -> visual {after}")
+
+    # ── Second review: the animation and reader messages ─────────────────────
+    # Each check names what it guards, and each failed before its fix.
+    here = bpy.context.scene
+    held_count = (here.ls3d_animated_object_count,
+                  here.ls3d_animated_count_pinned)
+    anim_ops = ls3d_module("5ds.ops")
+    track_ops = ls3d_module("tck.ops")
+    shadow_ops = ls3d_module("6ds.ops")
+
+    def fix_of(text, needle):
+        """The fix printed under the first problem line naming *needle*."""
+        rows = text.splitlines()
+        for index, line in enumerate(rows):
+            if needle in line and ("ERROR: " in line or "WARNING: " in line):
+                if index + 1 < len(rows) and "To fix: " in rows[index + 1]:
+                    return rows[index + 1].split("To fix: ", 1)[1]
+                return None
+        return None
+
+    class _Menu:
+        """Stands in for a File menu, remembering the entries put in it."""
+
+        def __init__(self):
+            self.layout = self
+            self.labels = []
+
+        def operator(self, _idname, text="", **_k):
+            self.labels.append(text)
+            return type("Op", (), {})()
+
+    imports = _Menu()
+    for add in (io_mafia_toolkit.menu_func_import, anim_ops.menu_func_import,
+                track_ops.menu_func_import_track,
+                shadow_ops.menu_func_import):
+        add(imports, bpy.context)
+    exports = _Menu()
+    anim_ops.menu_func_export(exports, bpy.context)
+    export_entry = f"File > Export > {exports.labels[0]}"
+
+    def still_and_door():
+        """A still 'crate', selected alone, beside an animated 'door'."""
+        fresh_scene()
+        on_25()
+        here.frame_start, here.frame_end = 0, 20
+        bpy.ops.mesh.primitive_cube_add()
+        crate = bpy.context.object
+        crate.name = "crate"
+        bpy.ops.mesh.primitive_cube_add(location=(3.0, 0.0, 0.0))
+        door = bpy.context.object
+        door.name = "door"
+        door.keyframe_insert("location", frame=0)
+        door.location = (3.0, 0.0, 2.0)
+        door.keyframe_insert("location", frame=20)
+        for obj in here.objects:
+            obj.select_set(obj is crate)
+        bpy.context.view_layer.objects.active = crate
+        return crate, door
+
+    def export_4ds(path, **options):
+        return run(lambda: getattr(bpy.ops.export_scene, "4ds")(
+            filepath=path, **options))
+
+    # Review 16: Selected Objects Only with nothing selected animated. A model
+    # that says it has no animated objects is written, as before, and the
+    # .5ds left out is a warning; the fix clears it.
+    crate, door = still_and_door()
+    here.ls3d_animated_object_count = 0          # typed: the door is keyed
+    still = os.path.join(work, "still_zero.4ds")
+    outcome, text, _r = export_4ds(still, selection_only=True,
+                                   write_animation=True)
+    told = fix_of(text, "so no .5ds was written beside the model")
+    alone = (os.path.isfile(still)
+             and not os.path.exists(os.path.splitext(still)[0] + ".5ds"))
+    followed, followed_text, _r = export_4ds(still, selection_only=True,
+                                             write_animation=False)
+    check("still selection, model not animated: the model is written and "
+          "the missing .5ds is a warning whose fix clears it",
+          outcome == {"FINISHED"} and alone
+          and told == ("Select the animated objects as well, or turn off "
+                       "Write Its Animation.")
+          and "Key a joint" not in text
+          and followed == {"FINISHED"} and "Export OK" in followed_text,
+          f"export {outcome}, model alone {alone}, fix {told!r}; "
+          f"after it {followed}: {lines_of(followed_text, 'WARNING')}")
+
+    # Review 16: a model that says it is animated would send the game looking
+    # for the .5ds this export cannot write, so that is refused - with a fix
+    # about the selection, which works either way it is read.
+    crate, door = still_and_door()
+    here.ls3d_animated_count_pinned = False
+    here.ls3d_animated_object_count = 1
+    promised = os.path.join(work, "still_one.4ds")
+    outcome, text, _r = export_4ds(promised, selection_only=True,
+                                   write_animation=True)
+    told = fix_of(text, "Nothing among the selected objects is animated")
+    refused = (outcome == {"CANCELLED"} and not os.path.exists(promised)
+               and "says it has 1 animated object(s)" in text
+               and bool(told)
+               and told.startswith("Select the animated objects as well.")
+               and "turn off Write Its Animation" in told
+               and "Animated Objects to 0" in told
+               and "Key a joint" not in text)
+    door.select_set(True)
+    with_door, door_text, _r = export_4ds(promised, selection_only=True,
+                                          write_animation=True)
+    both = (os.path.isfile(promised)
+            and os.path.isfile(os.path.splitext(promised)[0] + ".5ds"))
+    door.select_set(False)
+    here.ls3d_animated_object_count = 0
+    standing, standing_text, _r = export_4ds(promised, selection_only=True,
+                                             write_animation=False)
+    check("still selection, model says it is animated: refused with a fix "
+          "about the selection, and both ways of following it export",
+          refused and with_door == {"FINISHED"} and both
+          and "Nothing among" not in door_text
+          and standing == {"FINISHED"} and "Export OK" in standing_text,
+          f"export {outcome}, fix {told!r}; door selected {with_door} "
+          f"(both files {both}); standing still {standing}")
+
+    # Review 16: the dialog asks the selection, not the scene, whether there
+    # is an animation to write - grayed, so a ticked box can still be cleared.
+    class _Layout:
+        def __init__(self, log):
+            self.log = log
+            self.enabled = True
+            self.active = True
+
+        def _child(self, *_a, **_k):
+            return _Layout(self.log)
+
+        box = row = column = split = _child
+
+        def label(self, text="", **_k):
+            self.log.append(("label", text))
+
+        def prop(self, _data, name, **_k):
+            self.log.append(("prop", name, self.enabled, self.active))
+
+        def separator(self, *_a, **_k):
+            pass
+
+        def operator(self, *_a, **_k):
+            return type("Op", (), {})()
+
+    class _ExportDialog:
+        selection_only = True
+        write_animation = True
+        write_motion = True
+        fix_long_turns = False
+        filepath = "dialog.4ds"
+
+        def __init__(self, log):
+            self.layout = _Layout(log)
+
+    def dialog_state():
+        log = []
+        io_mafia_toolkit.Export4DS.draw(_ExportDialog(log), bpy.context)
+        box = next((entry[2:] for entry in log
+                    if entry[:2] == ("prop", "write_animation")), None)
+        return box, [entry[1] for entry in log if entry[0] == "label"]
+
+    crate, door = still_and_door()
+    still_box, still_labels = dialog_state()
+    door.select_set(True)
+    door_box, door_labels = dialog_state()
+    check("the export dialog grays Write Its Animation when nothing selected "
+          "is animated, and says so",
+          still_box == (True, False)
+          and "Nothing selected is animated." in still_labels
+          and door_box == (True, True)
+          and "Written as 'dialog.5ds'." in door_labels,
+          f"crate alone (enabled, active) {still_box}, "
+          f"with the door {door_box}")
+
+    # Review 16: the animation export on its own says the same of a selection.
+    crate, door = still_and_door()
+    alone = os.path.join(work, "still.5ds")
+    outcome, text, _r = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=alone, selection_only=True))
+    told = fix_of(text, "Nothing among the selected objects is animated")
+    followed, _t, _r = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=alone, selection_only=False))
+    check("the .5ds export of a still selection points at the selection",
+          outcome == {"CANCELLED"}
+          and told == ("Select the animated objects as well, or turn off "
+                       "Selected Objects Only.")
+          and followed == {"FINISHED"} and os.path.isfile(alone),
+          f"export {outcome}, fix {told!r}, after it {followed}")
+
+    # Review 3: too many keys names a menu Blender has.
+    import inspect
+    import bl_ui.space_graph as space_graph
+    crowded = anim_codec.Track(name="door")
+    crowded.positions = [(frame, (0.0, 0.0, 0.0))
+                         for frame in range(anim_codec.MAX_U16 + 1)]
+    refusals = []
+    anim_codec.validate_animation(
+        anim_codec.Animation(end_frame=anim_codec.MAX_U16, tracks=[crowded]),
+        lambda message, fix=None: refusals.append((message, fix)),
+        lambda message, fix=None: None)
+    counted = [pair for pair in refusals if "can hold at most" in pair[0]]
+    menu_path = (space_graph.GRAPH_MT_key.bl_label == "Key"
+                 and "GRAPH_MT_key_density" in inspect.getsource(
+                     space_graph.GRAPH_MT_key.draw)
+                 and space_graph.GRAPH_MT_key_density.bl_label == "Density"
+                 and "graph.clean" in inspect.getsource(
+                     space_graph.GRAPH_MT_key_density.draw)
+                 and bpy.ops.graph.clean.get_rna_type().name
+                 == "Clean Keyframes")
+    check("too many keys on a track: the fix is Key > Density > Clean "
+          "Keyframes, where Blender has it",
+          len(counted) == 1 and bool(counted[0][1])
+          and "Key > Density > Clean Keyframes" in counted[0][1]
+          and "Clean Channels" not in counted[0][1] and menu_path,
+          f"{counted[:1]}; menu path in Blender {menu_path}")
+
+    # Review 13: American English.
+    jumbled = anim_codec.Track(name="door")
+    jumbled.positions = [(10, (0.0, 0.0, 0.0)), (0, (1.0, 0.0, 0.0))]
+    said = []
+    anim_codec.validate_animation(
+        anim_codec.Animation(end_frame=10, tracks=[jumbled]),
+        lambda message, fix=None: None,
+        lambda message, fix=None: said.append(message))
+    order = [message for message in said if "out of order" in message]
+    check("keys out of order: the game walks them forward",
+          len(order) == 1 and "walks them forward and" in order[0]
+          and "forwards" not in order[0], f"{order}")
+
+    # Review 5: keys past the end. Only the .5ds export has Use Scene Frame
+    # Range, so the fix names it by its menu entry, and holds wherever it is
+    # said.
+    def past_warnings(animation):
+        heard = []
+        anim_codec.validate_animation(
+            animation, lambda message, fix=None: None,
+            lambda message, fix=None: heard.append((message, fix)))
+        return [pair for pair in heard if "never play" in pair[0]]
+
+    keyed = anim_codec.Track(name="door")
+    keyed.positions = [(0, (0.0, 0.0, 0.0)), (20, (1.0, 0.0, 0.0))]
+    keys_past = past_warnings(anim_codec.Animation(end_frame=10,
+                                                   tracks=[keyed]))
+    cued = anim_codec.Track(name=anim_codec.NOTIFY_TRACK)
+    cued.named_notes = [(5, "start"), (30, "stop")]
+    cues_past = past_warnings(anim_codec.Animation(end_frame=10,
+                                                   tracks=[cued]))
+    keys_fix = keys_past[0][1] if len(keys_past) == 1 else ""
+    cues_fix = cues_past[0][1] if len(cues_past) == 1 else ""
+
+    fresh_scene()
+    on_25()
+    here.frame_start, here.frame_end = 0, 10
+    bpy.ops.mesh.primitive_cube_add()
+    lid = bpy.context.object
+    lid.name = "lid"
+    lid.keyframe_insert("location", frame=0)
+    lid.location = (0.0, 0.0, 1.0)
+    lid.keyframe_insert("location", frame=20)
+    needle = "Track 'lid' has position keys up to frame 20, past frame 10"
+    _o, check_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    _o, model_text, _r = export_4ds(os.path.join(work, "lid.4ds"),
+                                    write_animation=True)
+    _o, anim_text, _r = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=os.path.join(work, "lid.5ds")))
+    said_fixes = {fix_of(t, needle) for t in (check_text, model_text,
+                                              anim_text)}
+    _o, ranged_text, _r = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=os.path.join(work, "lid_keys.5ds"), use_scene_range=False))
+    here.frame_end = 20
+    _o, longer_text, _r = run(lambda: bpy.ops.ls3d.check_animation())
+    check("keys past the end: one fix in Check, the model export and the "
+          "animation export, naming the .5ds export's menu entry",
+          export_entry == "File > Export > 5DS Mafia Animation (.5ds)"
+          and export_entry in keys_fix
+          and "Use Scene Frame Range off" in keys_fix
+          and "in the export" not in keys_fix
+          and "Move the cues to frame 10 or earlier" in cues_fix
+          and "keep Use Scene Frame Range on" in cues_fix
+          and said_fixes == {keys_fix.replace("door", "lid")}
+          and "never play" not in ranged_text
+          and "never play" not in longer_text,
+          f"keys {keys_fix!r}; cues {cues_fix!r}; said {said_fixes}; "
+          f"range off clears it {'never play' not in ranged_text}, a later "
+          f"end clears it {'never play' not in longer_text}")
+
+    # Review 6: the length refusal's fix holds whether the end is the scene's
+    # end frame or the last key, and leaves moving keys to the key's own.
+    refusals = []
+    reach = anim_codec.Track(name="crate")
+    reach.positions = [(0, (0.0, 0.0, 0.0)), (70000, (1.0, 0.0, 0.0))]
+    anim_codec.validate_animation(
+        anim_codec.Animation(end_frame=70000, tracks=[reach]),
+        lambda message, fix=None: refusals.append((message, fix)),
+        lambda message, fix=None: None)
+    anim_codec.validate_animation(
+        anim_codec.Animation(end_frame=-5, tracks=[]),
+        lambda message, fix=None: refusals.append((message, fix)),
+        lambda message, fix=None: None)
+    length = next((fix for message, fix in refusals
+                   if "runs to frame 70,000" in message), "")
+    before_start = next((fix for message, fix in refusals
+                         if "ends at frame -5" in message), "")
+
+    fresh_scene()
+    on_25()
+    here.frame_start, here.frame_end = 0, 100
+    bpy.ops.mesh.primitive_cube_add()
+    reach = bpy.context.object
+    reach.name = "crate"
+    reach.keyframe_insert("location", frame=0)
+    reach.location = (1.0, 0.0, 0.0)
+    reach.keyframe_insert("location", frame=70000)
+    far = os.path.join(work, "far.5ds")
+    too_far, far_text, _r = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=far, use_scene_range=False))
+    reach.keyframe_delete("location", frame=70000)
+    reach.keyframe_insert("location", frame=anim_codec.MAX_U16)
+    by_key, _t, _r = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=far, use_scene_range=False))
+    here.frame_end = 70000
+    by_scene, _t, _r = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=far, use_scene_range=True))
+    here.frame_end = anim_codec.MAX_U16
+    by_end, _t, _r = run(lambda: getattr(bpy.ops.export_scene, "5ds")(
+        filepath=far, use_scene_range=True))
+    check("the length refusal's fix holds with the end on the scene's end "
+          "frame or on the last key",
+          "End the animation by frame 65,535" in length
+          and "Set the scene's end frame to 65,535" not in length
+          and "Move the key" not in length
+          and export_entry in length
+          and "Use Scene Frame Range off" in length
+          and before_start.startswith("End the animation on frame 0 or later")
+          and "Set the scene's end frame to 0" not in before_start
+          and too_far == {"CANCELLED"} and fix_of(far_text, "70,000")
+          == length and by_key == {"FINISHED"}
+          and by_scene == {"CANCELLED"} and by_end == {"FINISHED"},
+          f"fix {length!r}; range off {too_far}, key moved {by_key}; range "
+          f"on past the limit {by_scene}, end brought in {by_end}")
+
+    # Review 9: a file of another kind under the wrong extension, said one way
+    # by every reader, with the File > Import entry as the menu shows it.
+    shadow = next((os.path.join(models_dir, name)
+                   for name in sorted(os.listdir(models_dir))
+                   if name.lower().endswith(".6ds")), None)
+    animation_file = os.path.join(anims, "!!!Dite001.5DS")
+    track_file = os.path.join(anims, "!!!Dite001.tck")
+    nouns = {"5ds": "an animation", "tck": "a movement track",
+             "4ds": "a 4DS model"}
+    wrong = (
+        (tommy, "model_as.5ds", "5ds", "a 4DS model",
+         "4DS Mafia Model (.4ds)"),
+        (track_file, "track_as.5ds", "5ds", "a TCK movement track",
+         "TCK Mafia Movement (.tck)"),
+        (shadow, "shadow_as.5ds", "5ds", "a 6DS shadow",
+         "6DS Mafia Shadow (.6ds)"),
+        (tommy, "model_as.tck", "tck", "a 4DS model",
+         "4DS Mafia Model (.4ds)"),
+        (animation_file, "anim_as.tck", "tck", "a 5DS animation",
+         "5DS Mafia Animation (.5ds)"),
+        (shadow, "shadow_as.tck", "tck", "a 6DS shadow",
+         "6DS Mafia Shadow (.6ds)"),
+        (animation_file, "anim_as.4ds", "4ds", "a 5DS animation",
+         "5DS Mafia Animation (.5ds)"),
+    )
+    verdicts = {}
+    for source, name, kind, what, entry in wrong:
+        path = os.path.join(work, name)
+        shutil.copyfile(source, path)
+        fresh_scene()
+        outcome, text, _r = run(lambda: getattr(bpy.ops.import_scene, kind)(
+            filepath=path))
+        said = f"'{name}' is not {nouns[kind]}: it starts the way {what} does."
+        verdicts[name] = (outcome == {"CANCELLED"} and said in text
+                          and fix_of(text, said)
+                          == f"Import it with File > Import > {entry}, or "
+                             f"pick the right .{kind} file."
+                          and entry in imports.labels)
+    # The travel loaded beside an animation, with nothing at the top of the
+    # scene to hang it on, sends the person to the same menu.
+    fresh_scene()
+    bpy.ops.object.empty_add()
+    top = bpy.context.object
+    bpy.ops.object.empty_add()
+    hung = bpy.context.object
+    hung.parent = top
+    _o, text, _r = run(lambda: track_ops.load_motion_track(
+        track_file, bpy.context,
+        report_module.Report().begin("Loading", "TCK"), [hung], "travel"))
+    verdicts["travel with nothing to hang on"] = (
+        "File > Import > TCK Mafia Movement (.tck)" in (fix_of(
+            text, "was not loaded: nothing this animation drives") or "")
+        and "TCK Mafia Movement (.tck)" in imports.labels)
+    check("a file of another kind is said one way by every reader, naming "
+          "the File > Import entry as the menu shows it",
+          all(verdicts.values()), f"{verdicts}; menu {imports.labels}")
+
+    # Review 10: an empty file says it is empty, a file that cannot be read
+    # is said one way, and the version fix is something to do.
+    empties = {}
+    for kind, what in (("5ds", "animation"), ("tck", "movement track")):
+        path = os.path.join(work, f"empty.{kind}")
+        open(path, "wb").close()
+        fresh_scene()
+        outcome, text, _r = run(lambda: getattr(bpy.ops.import_scene, kind)(
+            filepath=path))
+        said = f"'empty.{kind}' is empty, so there is no {what} in it."
+        empties[kind] = (outcome == {"CANCELLED"} and said in text
+                         and bool(fix_of(text, said)))
+    unread = {}
+    for kind in ("4ds", "5ds", "tck", "6ds"):
+        fresh_scene()
+        outcome, text, _r = run(lambda: getattr(bpy.ops.import_scene, kind)(
+            filepath=os.path.join(work, f"nothere.{kind}")))
+        said = f"Could not read 'nothere.{kind}': "
+        unread[kind] = (outcome == {"CANCELLED"} and said in text
+                        and fix_of(text, said)
+                        == "Check that the file is there and that it can be "
+                           "opened."
+                        and work not in text)
+    with open(animation_file, "rb") as handle:
+        raw = bytearray(handle.read())
+    raw[4:6] = struct.pack("<H", 3)
+    third = os.path.join(work, "v3.5ds")
+    with open(third, "wb") as handle:
+        handle.write(bytes(raw))
+    fresh_scene()
+    outcome, text, _r = run(lambda: getattr(bpy.ops.import_scene, "5ds")(
+        filepath=third))
+    version_fix = fix_of(text, "'v3.5ds' is a version 3 animation")
+    check("an empty .5ds or .tck says it is empty, an unreadable file is said "
+          "one way by every reader, and the version fix is an action",
+          all(empties.values()) and all(unread.values())
+          and version_fix == ("Use a version 20 animation - the ones in the "
+                              "game's anims folder."),
+          f"empty {empties}; unreadable {unread}; version fix "
+          f"{version_fix!r}")
+
+    # Review 12: a missing texture folder is said without its path, and the
+    # fix names the preference and the add-on as Blender lists them.
+    real_preferences = io_mafia_toolkit.get_preferences
+    missing_maps = os.path.join(work, "no_maps_here")
+
+    class _MissingMaps:
+        textures_path = missing_maps
+        show_raw_flags = True
+
+        def __getattr__(self, name):
+            return getattr(real_preferences(), name)
+
+    io_mafia_toolkit.get_preferences = lambda: _MissingMaps()
+    try:
+        fresh_scene()
+        outcome, text, _r = run(lambda: import_op(tommy))
+    finally:
+        io_mafia_toolkit.get_preferences = real_preferences
+    gone = ("The texture folder set in the add-on's preferences does not "
+            "exist, so textures will not be loaded.")
+    try:
+        label = io_mafia_toolkit.LS3D_AddonPreferences.bl_rna.properties[
+            "textures_path"].name
+    except (AttributeError, KeyError):
+        label = None
+    import bl_ui.space_userpref as space_userpref
+    check("a missing texture folder is said without its path, with the "
+          "preference to set and where it is",
+          outcome == {"FINISHED"} and gone in text
+          and "no_maps_here" not in text
+          and fix_of(text, gone)
+          == ("Point Texture Folder in the add-on's preferences (Edit > "
+              "Preferences > Add-ons > Mafia Toolkit) at the game's maps "
+              "folder.")
+          and label == "Texture Folder"
+          and io_mafia_toolkit.bl_info["name"] == "Mafia Toolkit"
+          and space_userpref.USERPREF_PT_addons.bl_label == "Add-ons",
+          f"import {outcome}: {lines_of(text, 'WARNING')}; preference "
+          f"{label!r}")
+
+    # Review 27 and 32: the game's own models of other versions are not
+    # called damaged.
+    others = [os.path.join(models_dir, name)
+              for name in ("alfa10.4ds", "tvoda01.4DS")
+              if os.path.isfile(os.path.join(models_dir, name))]
+    if not others:
+        with open(tommy, "rb") as handle:
+            raw = bytearray(handle.read())
+        raw[4:6] = struct.pack("<H", 27)
+        others = [os.path.join(work, "version27.4ds")]
+        with open(others[0], "wb") as handle:
+            handle.write(bytes(raw))
+    versions = {}
+    for path in others:
+        fresh_scene()
+        outcome, text, _r = run(lambda: import_op(path))
+        error = next((line.split("ERROR: ", 1)[1]
+                      for line in lines_of(text, "ERROR")), "")
+        told = fix_of(text, error[:40]) if error else None
+        versions[os.path.basename(path)] = (
+            outcome == {"CANCELLED"}
+            and "The game loads only version 29 models, so it cannot use "
+                "this file as it is" in error
+            and "damaged" not in error and bool(told)
+            and told.startswith("Use a version 29 model instead.")
+            and "it may be damaged" in told and "it is damaged" not in told)
+    check("a model of another version is said to be one the game cannot "
+          "load, and damage only as a possibility",
+          bool(versions) and all(versions.values()), f"{versions}")
+
+    here.ls3d_animated_count_pinned = False
+    here.ls3d_animated_object_count, here.ls3d_animated_count_pinned = \
+        held_count
+    fresh_scene()
+
+
+def run_shadows_readers_checks(models_dir, out_dir):
+    """Shadows and readers: where a shadow piece goes and what it is made of,
+    what a damaged or wrong file says on import, and where a joint or body
+    hung from a Model comes in."""
+    import contextlib
+    import io
+
+    import io_mafia_toolkit as addon
+
+    codec4 = ls3d_module("4ds.codec")
+    shadow_codec = ls3d_module("6ds.codec")
+    shadow_io = ls3d_module("6ds.io")
+    joint_space = ls3d_module("4ds.joint_space")
+    os.makedirs(out_dir, exist_ok=True)
+    tommy = os.path.join(models_dir, "Tommy.4ds")
+    scene = bpy.context.scene
+
+    def heard(call):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            outcome = call()
+        return outcome, buffer.getvalue()
+
+    def problems(said):
+        """``(level, message, fix or None)`` for every error and warning."""
+        lines = said.splitlines()
+        found = []
+        for index, line in enumerate(lines):
+            match = re.search(r"\] (ERROR|WARNING): (.*)$", line)
+            if not match:
+                continue
+            following = lines[index + 1] if index + 1 < len(lines) else ""
+            fix = re.search(r"\]   To fix: (.*)$", following)
+            found.append((match.group(1), match.group(2),
+                          fix.group(1) if fix else None))
+        return found
+
+    def import_6ds(path, **options):
+        return getattr(bpy.ops.import_scene, "6ds")(filepath=path, **options)
+
+    def export_6ds(path, **options):
+        return getattr(bpy.ops.export_scene, "6ds")(filepath=path, **options)
+
+    def cube(name, location=(0.0, 0.0, 0.0)):
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=location)
+        made = bpy.context.object
+        made.name = name
+        return made
+
+    def triangulated_piece(name, source):
+        """A triangulated copy of *source*, where it stands, as a shadow."""
+        mesh = source.data.copy()
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bmesh.ops.triangulate(bm, faces=list(bm.faces))
+        bm.to_mesh(mesh)
+        bm.free()
+        piece = bpy.data.objects.new(name, mesh)
+        scene.collection.objects.link(piece)
+        piece.matrix_world = source.matrix_world.copy()
+        piece.ls3d_is_shadow = True
+        return piece
+
+    def no_path(text):
+        return bool(text) and ":/" not in text and ":\\" not in text
+
+    def same_file(path, original):
+        """True where *path* holds *original*'s bytes, the stamp left aside."""
+        if not os.path.isfile(path):
+            return False
+        with open(path, "rb") as made, open(original, "rb") as kept:
+            first, second = bytearray(made.read()), bytearray(kept.read())
+        first[6:14] = second[6:14] = bytes(8)
+        return first == second
+
+    def off_frame_said(said):
+        """The export's warnings that a piece casts away from where it
+        stands."""
+        return [p for p in problems(said) if p[0] == "WARNING"
+                and re.search(r"(is|are) not hung on", p[1])]
+
+    def hang_on_object(piece, target):
+        """Select the piece, then *target*: Ctrl+P > Object (Keep Transform)."""
+        bpy.ops.object.select_all(action="DESELECT")
+        piece.select_set(True)
+        target.select_set(True)
+        bpy.context.view_layer.objects.active = target
+        return bpy.ops.object.parent_set(type="OBJECT", keep_transform=True)
+
+    def hang_on_joint(piece, armature, joint):
+        """Select the piece, then the armature, pick the joint in Pose Mode,
+        Ctrl+P > Bone with Keep Transform ticked."""
+        bpy.ops.object.select_all(action="DESELECT")
+        piece.select_set(True)
+        armature.select_set(True)
+        bpy.context.view_layer.objects.active = armature
+        bpy.ops.object.mode_set(mode="POSE")
+        armature.data.bones.active = armature.data.bones[joint]
+        outcome = bpy.ops.object.parent_set(type="BONE", keep_transform=True)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.context.view_layer.update()
+        return outcome
+
+    def cast_apart(path, piece, place):
+        """How far the written piece lands in game, put on *place*, from
+        where *piece* stands: the furthest of its vertices."""
+        from mathutils import Vector
+        written = shadow_codec.read_shadow_file(path).groups[0].vertices
+        stands = [piece.matrix_world @ v.co for v in piece.data.vertices]
+        cast = [place @ Vector((x, z, y)) for x, y, z in written]
+        return max((a - b).length for a, b in zip(cast, stands))
+
+    # ── A piece not hung on its frame goes out by its own numbers, and is said ─
+    # The game puts each piece on the frame of its name. A piece hung on that
+    # frame is written where it stands on it; one that is not is written by
+    # its own location, rotation and scale, as 1.0.2 wrote it, which is what
+    # keeps a shadow imported with its pieces at the origin to the bit. A
+    # crate's shadow standing on the crate at x = 5 but not hung on it then
+    # casts 5 m off, which is said once, and the fix makes it cast there.
+    fresh_scene()
+    crate = cube("crate", (5.0, 0.0, 0.0))
+    piece = triangulated_piece("crate.001", crate)
+    bpy.context.view_layer.update()
+    loose_path = os.path.join(out_dir, "offset_loose.6ds")
+    loose, loose_said = heard(lambda: export_6ds(loose_path))
+    loose_told = off_frame_said(loose_said)
+    loose_xs = ([v[0] for v in shadow_codec.read_shadow_file(loose_path)
+                 .groups[0].vertices] if loose == {"FINISHED"} else [0.0])
+    hung_op = hang_on_object(piece, crate)
+    bpy.context.view_layer.update()
+    hung_path = os.path.join(out_dir, "offset_hung.6ds")
+    hung, hung_said = heard(lambda: export_6ds(hung_path))
+    hung_apart = (cast_apart(hung_path, piece, crate.matrix_world)
+                  if hung == {"FINISHED"} else None)
+    check("a shadow piece not hung on its object is written by its own "
+          "numbers and said to cast 5 m off, once, and Ctrl+P > Object "
+          "(Keep Transform) as the fix says makes it cast where it stands",
+          loose == {"FINISHED"}
+          and (round(min(loose_xs), 4), round(max(loose_xs), 4)) == (4.5, 5.5)
+          and len(loose_told) == 1 and "'crate.001'" in loose_told[0][1]
+          and "5.00 m" in loose_told[0][1]
+          and "Ctrl+P > Object (Keep Transform)" in (loose_told[0][2] or "")
+          and "Hang On Model Frames" in (loose_told[0][2] or "")
+          and hung_op == {"FINISHED"} and hung == {"FINISHED"}
+          and hung_apart is not None and hung_apart < 1e-5
+          and not off_frame_said(hung_said),
+          f"loose x {min(loose_xs):.3f}..{max(loose_xs):.3f}, said "
+          f"{[(p[1][:90], (p[2] or '')[:60]) for p in loose_told]}; after "
+          f"the fix {hung_op} {hung}, casts {hung_apart} from where it "
+          f"stands, said {off_frame_said(hung_said)}")
+
+    # The same on a joint: a piece standing near Tommy's right hand, first
+    # hung from something else, so Keep Transform matters - with it off, a
+    # piece already hung from something jumps by that parent's offset.
+    fresh_scene()
+    import_op(tommy)
+    armature = next(o for o in scene.objects
+                    if o.type == "ARMATURE" and "r_hand" in o.data.bones)
+    bpy.context.view_layer.update()
+    hand_world = (armature.matrix_world
+                  @ armature.pose.bones["r_hand"].matrix).translation
+    holder = bpy.data.objects.new("holder", None)
+    scene.collection.objects.link(holder)
+    holder.location = (0.3, -0.2, 0.4)
+    stand_in = cube("hand_stand_in", tuple(hand_world))
+    hand = triangulated_piece("r_hand", stand_in)
+    bpy.data.objects.remove(stand_in, do_unlink=True)
+    bpy.context.view_layer.update()
+    hang_on_object(hand, holder)
+    bpy.context.view_layer.update()
+    loose_path = os.path.join(out_dir, "joint_loose.6ds")
+    loose, loose_said = heard(lambda: export_6ds(loose_path))
+    loose_told = off_frame_said(loose_said)
+    hung_op = hang_on_joint(hand, armature, "r_hand")
+    hung_path = os.path.join(out_dir, "joint_hung.6ds")
+    hung, hung_said = heard(lambda: export_6ds(hung_path))
+    hung_apart = (cast_apart(hung_path, hand, armature.matrix_world
+                             @ armature.pose.bones["r_hand"].matrix)
+                  if hung == {"FINISHED"} else None)
+    fix = loose_told[0][2] or "" if loose_told else ""
+    check("a shadow piece not hung on its joint is said to cast off, and "
+          "Ctrl+P > Bone with Keep Transform ticked, as the fix says, makes "
+          "it cast where it stands, even from a piece hung elsewhere before",
+          loose == {"FINISHED"} and len(loose_told) == 1
+          and "the joint 'r_hand'" in loose_told[0][1]
+          and re.search(r"casts \d+\.\d\d m from where it stands",
+                        loose_told[0][1]) is not None
+          and "Ctrl+P > Bone" in fix and "Keep Transform" in fix
+          and "Adjust Last Operation" in fix and "'r_hand'" in fix
+          and hung_op == {"FINISHED"} and hung == {"FINISHED"}
+          and hung_apart is not None and hung_apart < 1e-4
+          and not off_frame_said(hung_said),
+          f"said {[(p[1][:120], (p[2] or '')[:80]) for p in loose_told]}; "
+          f"after the fix {hung_op} {hung}, casts {hung_apart} from where it "
+          f"stands, said {off_frame_said(hung_said)}")
+
+    # ── A game shadow left at the origin goes out as the file has it ──────────
+    # Imported with the default options, with its model in the scene, the
+    # pieces show at the origin: said on import, and once more on export, and
+    # written to the bit. The import's fix - delete what it added, which is
+    # what the Outliner's Delete Hierarchy on its collection does, and import
+    # again with Hang On Model Frames - leaves one set of pieces, on their
+    # joints, written to the bit with nothing to say.
+    shadow_man = os.path.join(models_dir, "ShadowMan.6ds")
+    fresh_scene()
+    import_op(tommy)
+    before = set(bpy.data.collections)
+    imported, import_said = heard(lambda: import_6ds(shadow_man))
+    import_told = [p for p in problems(import_said) if p[0] == "WARNING"]
+    added = [c for c in bpy.data.collections if c not in before]
+    added_names = [c.name for c in added]
+    loose_path = os.path.join(out_dir, "ShadowMan_loose.6ds")
+    loose, loose_said = heard(lambda: export_6ds(loose_path))
+    loose_told = off_frame_said(loose_said)
+    loose_same = same_file(loose_path, shadow_man)
+    # Delete Hierarchy on the import's collection.
+    for gone in added:
+        for obj in list(gone.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.collections.remove(gone)
+    again, again_import = heard(lambda: import_6ds(shadow_man,
+                                                   parent_to_frames=True))
+    pieces_now = len(shadow_io.shadow_pieces(scene))
+    again_path = os.path.join(out_dir, "ShadowMan_again.6ds")
+    written, again_said = heard(lambda: export_6ds(again_path))
+    import_fix = import_told[0][2] or "" if import_told else ""
+    check("a game shadow imported with its pieces at the origin is said to "
+          "show away from where the game casts it, goes out to the bit with "
+          "one warning, and the import's fix leaves one set of pieces that "
+          "goes out to the bit",
+          imported == {"FINISHED"} and len(import_told) == 1
+          and "show at the scene origin" in import_told[0][1]
+          and "written as the file has them" in import_told[0][1]
+          and len(added_names) == 1 and f"'{added_names[0]}'" in import_fix
+          and "Delete Hierarchy" in import_fix
+          and "Hang On Model Frames ticked" in import_fix
+          and loose == {"FINISHED"} and loose_same
+          and len(loose_told) == 1
+          and "17 shadow pieces are not hung" in loose_told[0][1]
+          and again == {"FINISHED"} and pieces_now == 17
+          and written == {"FINISHED"} and same_file(again_path, shadow_man)
+          and not [p for p in problems(again_import) + problems(again_said)
+                   if p[0] in ("WARNING", "ERROR")],
+          f"import said {[(p[1][:80], (p[2] or '')[:120]) for p in import_told]}"
+          f"; loose export same bytes {loose_same}, said "
+          f"{[p[1][:100] for p in loose_told]}; after the fix {pieces_now} "
+          f"pieces, same bytes {same_file(again_path, shadow_man)}, said "
+          f"{[p[1][:80] for p in problems(again_import) + problems(again_said)]}")
+
+    # ── A piece hung on a joint is hung and written as 1.0.2 did ──────────────
+    # The bone carries no joint scale, so on Tommy's scaled joints the
+    # viewport shows a hung piece a little off where the game casts it; the
+    # numbers are the file's either way, and a .blend hung by 1.0.2 (its
+    # parent inverse only the bone's length taken back out) writes the same.
+    from mathutils import Matrix
+    girl_shadow = os.path.join(models_dir, "ShadowGirl.6ds")
+    pairings = [("Tommy.4ds", "ShadowMan.6ds"),
+                ("Tommy.4ds", "ShadowManHIGH.6ds"),
+                ("!TommyHIGH.4ds", "ShadowManHIGH.6ds"),
+                ("ShadowGirl.4ds", "ShadowGirl.6ds")]
+    results = {}
+    hanging = []
+    viewport_off = 0.0
+    for model, shadow in pairings:
+        fresh_scene()
+        import_op(os.path.join(models_dir, model))
+        import_6ds(os.path.join(models_dir, shadow), parent_to_frames=True)
+        bpy.context.view_layer.update()
+        for obj in shadow_io.shadow_pieces(scene):
+            if obj.parent_type != "BONE":
+                continue
+            bone = obj.parent.data.bones[obj.parent_bone]
+            hanging.append(obj.matrix_parent_inverse
+                           == Matrix.Translation((0.0, -bone.length, 0.0)))
+            space = joint_space.JointSpace(obj.parent, joint_space
+                                           .skinned_mesh_of(obj.parent,
+                                                            list(scene.objects)))
+            game = (obj.parent.matrix_world @ space.worlds[obj.parent_bone]
+                    @ obj.matrix_basis)
+            viewport_off = max([viewport_off] + [
+                ((game @ v.co) - (obj.matrix_world @ v.co)).length
+                for v in obj.data.vertices])
+        path = os.path.join(out_dir, f"{model}_{shadow}_hung.6ds")
+        outcome, said = heard(lambda: export_6ds(path))
+        results[(model, shadow)] = (outcome == {"FINISHED"}
+                                    and same_file(path, os.path.join(
+                                        models_dir, shadow))
+                                    and not off_frame_said(said))
+    check("a shadow hung on its model's joints is hung as 1.0.2 hung it and "
+          "comes back to the bit, on Tommy, Tommy HIGH and the girl",
+          all(results.values()) and bool(hanging) and all(hanging),
+          f"{results}; {sum(hanging)} of {len(hanging)} pieces hung with the "
+          f"bone's length alone; the viewport shows them up to "
+          f"{viewport_off * 100:.2f} cm off where the game casts them")
+
+    # ── A model imported after its shadow: its frame came in with an ending ───
+    # The piece had the name first, so the model's 'BODY' came in as
+    # 'BODY.001'. That is said, with the rename that puts it right - Blender's
+    # own rename (F2, the Outliner) then moves the ending to the piece.
+    fresh_scene()
+    alfa_shadow = os.path.join(models_dir, "alfaS.6ds")
+    import_6ds(alfa_shadow)
+    import_op(os.path.join(models_dir, "alfa00.4ds"))
+    first_path = os.path.join(out_dir, "alfaS_first.6ds")
+    first, first_said = heard(lambda: export_6ds(first_path))
+    first_told = [p for p in problems(first_said) if p[0] == "WARNING"]
+    renamed = scene.objects.get("BODY.001")
+    if renamed is not None and not renamed.ls3d_is_shadow:
+        # The rename F2 or the Outliner does when the name is taken.
+        renamed.rename("BODY", mode="SAME_ROOT")
+    after_path = os.path.join(out_dir, "alfaS_renamed.6ds")
+    after, after_said = heard(lambda: export_6ds(after_path))
+    check("a model's frame that came in with an ending because its shadow "
+          "piece had the name is said so, with the rename, which clears it",
+          first == {"FINISHED"} and len(first_told) == 1
+          and first_told[0][1].startswith(
+              "The model's 'BODY' came in as 'BODY.001', because the shadow "
+              "piece already had the name.")
+          and (first_told[0][2] or "").startswith(
+              "Rename 'BODY.001' back to 'BODY'.")
+          and "import" not in (first_told[0][2] or "").lower()
+          and same_file(first_path, alfa_shadow)
+          and after == {"FINISHED"} and same_file(after_path, alfa_shadow)
+          and not any("came in as" in p[1] or "named after no" in p[1]
+                      for p in problems(after_said)),
+          f"said {[(p[1], p[2]) for p in first_told]}; after the rename "
+          f"{sorted(o.name for o in scene.objects if o.name.startswith('BODY'))}"
+          f", said {[p[1][:80] for p in problems(after_said)]}")
+
+    # ── The shadow is read as the viewport shows it, and triangulated ─────────
+    fresh_scene()
+    quads = cube("quads")
+    quads.ls3d_is_shadow = True
+    by_modifier = cube("by_modifier", (3.0, 0.0, 0.0))
+    by_modifier.modifiers.new("Triangulate", "TRIANGULATE")
+    by_modifier.ls3d_is_shadow = True
+    mirrored = triangulated_piece("mirrored", cube("mirror_source", (6.0, 0, 0)))
+    bpy.data.objects.remove(scene.objects["mirror_source"], do_unlink=True)
+    from mathutils import Matrix
+    mirrored.data.transform(Matrix.Translation((1.0, 0.0, 0.0)))
+    mirrored.modifiers.new("Mirror", "MIRROR")
+    empty_piece = bpy.data.objects.new(
+        "no_faces", bpy.data.meshes.new("no_faces"))
+    empty_piece.data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [])
+    scene.collection.objects.link(empty_piece)
+    empty_piece.ls3d_is_shadow = True
+    bpy.context.view_layer.update()
+    path = os.path.join(out_dir, "modifiers.6ds")
+    outcome, said = heard(lambda: export_6ds(path))
+    counts = {}
+    if outcome == {"FINISHED"}:
+        for group in shadow_codec.read_shadow_file(path).groups:
+            counts[group.name] = (len(group.vertices), len(group.faces))
+    empty_told = [p for p in problems(said)
+                  if "'no_faces'" in p[1] and "no triangles" in p[1]]
+    check("a shadow piece is read with its modifiers and cut into triangles, "
+          "and one with no faces is warned about with a fix",
+          counts.get("quads") == (8, 12)
+          and counts.get("by_modifier") == (8, 12)
+          and counts.get("mirrored") == (16, 24)
+          and not any("more than three corners" in p[1]
+                      for p in problems(said))
+          and len(empty_told) == 1 and bool(empty_told[0][2]),
+          f"{outcome} {counts}; empty piece said {empty_told}")
+
+    # ── A piece named after nothing in the scene is said to be ────────────────
+    fresh_scene()
+    crate = cube("crate")
+    piece = triangulated_piece("crate_shadow", crate)
+    path = os.path.join(out_dir, "unmatched.6ds")
+    outcome, said = heard(lambda: export_6ds(path))
+    told = [p for p in problems(said)
+            if p[0] == "WARNING" and "'crate_shadow'" in p[1]]
+    piece.name = "crate.001"
+    matched, said_again = heard(lambda: export_6ds(path))
+    quiet = not any("named after no object" in p[1]
+                    for p in problems(said_again))
+    check("a shadow piece named after no object or joint in the scene is "
+          "warned about, with the object it was likely meant for",
+          outcome == {"FINISHED"} and len(told) == 1
+          and bool(told[0][2]) and "'crate'" in told[0][2]
+          and matched == {"FINISHED"} and quiet,
+          f"{told}; renamed to 'crate.001': quiet {quiet}")
+
+    # ── Names the Central European character set cannot hold are refused ─────
+    fresh_scene()
+    lamp = cube("Фара")
+    triangulated_piece("Фара.001", lamp)
+    path = os.path.join(out_dir, "letters.6ds")
+    if os.path.exists(path):
+        os.remove(path)
+    outcome, said = heard(lambda: export_6ds(path))
+    refusals = [p for p in problems(said) if p[0] == "ERROR"]
+    # Worded as the model's refusal is, so the two read the same.
+    letters_said = (
+        "The name of shadow piece 'Фара.001' has letters a file of this kind "
+        "cannot store (Ф, а, р): names are stored in the Central European "
+        "Windows character set, so they would be written as question marks, "
+        "and the game finds the object or joint a piece casts for by its "
+        "name.",
+        "Rename it using Latin letters, digits and common punctuation; "
+        "Central European letters such as č or ř are fine. Rename the object "
+        "or joint it belongs to with it.")
+    check("a shadow piece named with letters the file cannot hold is refused, "
+          "naming them in the model's wording, and nothing is written",
+          outcome == {"CANCELLED"} and not os.path.exists(path)
+          and len(refusals) == 1
+          and (refusals[0][1], refusals[0][2]) == letters_said,
+          f"{outcome}: {refusals}")
+
+    # Every refusal of the shadow's own rules carries a fix, in letters and
+    # counts rather than bytes.
+    fails = []
+    over = shadow_codec.Shadow()
+    over.groups.append(shadow_codec.ShadowGroup(
+        name="x" * 300, vertices=[(0.0, 0.0, 0.0)], faces=[(0, 0, 5)]))
+    over.groups.append(shadow_codec.ShadowGroup(
+        name="Фара", vertices=[(0.0, 0.0, 0.0)] * 3, faces=[(0, 1, 2)]))
+    over.groups.append(shadow_codec.ShadowGroup(
+        name="dense", vertices=[(0.0, 0.0, 0.0)] * 65536,
+        faces=[(0, 1, 2)] * 21846))
+    over.groups += [shadow_codec.ShadowGroup(
+        name=f"p{index}", vertices=[(0.0, 0.0, 0.0)] * 3, faces=[(0, 1, 2)])
+        for index in range(65536)]
+    shadow_codec.validate_shadow(
+        over, lambda message, fix=None: fails.append((message, fix)),
+        lambda *_a, **_k: None)
+    check("every shadow refusal carries a fix and counts letters, not bytes",
+          len(fails) == 6 and all(fix for _message, fix in fails)
+          and not any("byte" in message for message, _fix in fails),
+          [(message[:50], bool(fix)) for message, fix in fails])
+
+    # ── A damaged or wrong file says so, with a fix, by its own name ──────────
+    real_preferences = addon.get_preferences
+
+    class _NoFolder:
+        textures_path = ""
+
+        def __getattr__(self, name):
+            return getattr(real_preferences(), name)
+
+    with open(tommy, "rb") as handle:
+        tommy_bytes = handle.read()
+    cases = {}
+    trunc = os.path.join(out_dir, "trunc.4ds")
+    with open(trunc, "wb") as handle:
+        handle.write(tommy_bytes[:20000])
+    cases["trunc.4ds"] = (trunc, "'trunc.4ds' ends in the middle of frame")
+    anims = os.path.join(os.path.dirname(models_dir), "anims")
+    animation = next((os.path.join(anims, name)
+                      for name in sorted(os.listdir(anims))
+                      if name.lower().endswith(".5ds")), None)
+    anim_as = os.path.join(out_dir, "anim_as.4ds")
+    shutil.copyfile(animation, anim_as)
+    cases["anim_as.4ds"] = (anim_as, "starts the way a 5DS animation does")
+    boxed = codec4.Document(frames=[codec4.Frame(
+        frame_type=C.FRAME_DUMMY, name="box",
+        dummy=codec4.Dummy(bbox_min=(-1.0, -1.0, -1.0),
+                           bbox_max=(1.0, 1.0, 1.0)))])
+    raw = bytearray(codec4.write_document(boxed).getvalue())
+    raw[18] = 20                    # the first frame's type
+    badtype = os.path.join(out_dir, "badtype.4ds")
+    with open(badtype, "wb") as handle:
+        handle.write(bytes(raw))
+    cases["badtype.4ds"] = (badtype, "frame type 20 does not exist")
+    with open(girl_shadow, "rb") as handle:
+        girl_bytes = handle.read()
+    trunc6 = os.path.join(out_dir, "trunc.6ds")
+    with open(trunc6, "wb") as handle:
+        handle.write(girl_bytes[:len(girl_bytes) // 2])
+    cases["trunc.6ds"] = (trunc6,
+                          "'trunc.6ds' ends in the middle of a shadow piece")
+
+    told = {}
+    addon.get_preferences = lambda: _NoFolder()
+    try:
+        for name, (path, _expected) in cases.items():
+            fresh_scene()
+            if name.endswith(".6ds"):
+                told[name] = heard(lambda: import_6ds(path))
+            else:
+                told[name] = heard(lambda: import_op(path))
+    finally:
+        addon.get_preferences = real_preferences
+    verdicts = {}
+    for name, (path, expected) in cases.items():
+        outcome, said = told[name]
+        errors = [p for p in problems(said) if p[0] == "ERROR"]
+        verdicts[name] = (outcome == {"CANCELLED"} and len(errors) == 1
+                          and expected in errors[0][1]
+                          and bool(errors[0][2])
+                          and "offset" not in errors[0][1]
+                          and "magic" not in errors[0][1]
+                          and no_path(errors[0][1]) and no_path(errors[0][2]))
+    import_said = told["trunc.4ds"][1]
+    check("a damaged or wrong file is named by its own name and said what is "
+          "wrong with it in words, with a fix",
+          all(verdicts.values())
+          and "add-on's preferences" in import_said
+          and "addon preferences" not in import_said,
+          f"{verdicts}; "
+          + " | ".join(f"{p[1][:70]} / {p[2]}" for name in told
+                       for p in problems(told[name][1])
+                       if p[0] == "ERROR"))
+
+    # ── A joint hung from a Model says where it comes in, and what puts it back
+    box = (0.1, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 1)
+
+    def joint(name, parent, position):
+        return codec4.Frame(frame_type=C.FRAME_JOINT, parent_id=parent,
+                            position=position, name=name,
+                            joint=codec4.Joint(matrix=box, joint_id=0))
+
+    def model(name, position):
+        return codec4.Frame(frame_type=C.FRAME_MODEL, position=position,
+                            name=name)
+
+    def frames_of(path):
+        return [(f.name, f.parent_id, tuple(round(v, 4) for v in f.position))
+                for f in codec4.read_file(path).frames]
+
+    def hang(child, parent):
+        """Ctrl+P > Object (Without Inverse), as the fix says."""
+        bpy.ops.object.select_all(action="DESELECT")
+        child.select_set(True)
+        parent.select_set(True)
+        bpy.context.view_layer.objects.active = parent
+        return bpy.ops.object.parent_no_inverse_set()
+
+    held = os.path.join(out_dir, "held_joint.4ds")
+    codec4.write_file(codec4.Document(frames=[
+        model("Holder", (5.0, 0.0, 0.0)),
+        joint("r_thigh", 1, (0.0, 1.0, 0.0)),
+        joint("r_shin", 2, (0.0, -0.5, 0.0))]), held)
+    fresh_scene()
+    _outcome, said = heard(lambda: import_op(held))
+    told = [p for p in problems(said)
+            if p[0] == "WARNING" and "'r_thigh'" in p[1]]
+    armature = next(o for o in scene.objects if o.type == "ARMATURE")
+    hang(armature, scene.objects["Holder"])
+    held_back = os.path.join(out_dir, "held_joint_back.4ds")
+    export_op(held_back)
+    restored = (os.path.isfile(held_back)
+                and frames_of(held_back) == frames_of(held))
+    check("a joint hung from a Model says it comes in at the scene origin, and "
+          "its fix puts it back on the Model",
+          len(told) == 1 and "'Holder'" in told[0][1]
+          and "scene origin" in told[0][1]
+          and "stays where it is" not in told[0][1]
+          and bool(told[0][2]) and "Without Inverse" in told[0][2]
+          and restored,
+          f"{told}; written back as the file had it: {restored}")
+
+    # Two skeletons on two Models come in as one armature, which one parent
+    # cannot put back: the fix separates them first.
+    two = os.path.join(out_dir, "two_holders.4ds")
+    codec4.write_file(codec4.Document(frames=[
+        model("Enemy1", (5.0, 0.0, 0.0)), joint("r_thigh", 1, (0.0, 1.0, 0.0)),
+        model("Enemy2", (-5.0, 0.0, 0.0)),
+        joint("l_thigh", 3, (0.0, 1.0, 0.0))]), two)
+    fresh_scene()
+    _outcome, said = heard(lambda: import_op(two))
+    told = [p for p in problems(said)
+            if p[0] == "WARNING" and "Blender armature cannot hold" in p[1]]
+    armature = next(o for o in scene.objects if o.type == "ARMATURE")
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = armature
+    armature.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    for bone in armature.data.edit_bones:
+        bone.select = bone.select_head = bone.select_tail = (
+            bone.name == "l_thigh")
+    bpy.ops.armature.separate()
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for each in [o for o in scene.objects if o.type == "ARMATURE"]:
+        hang(each, scene.objects["Enemy1" if "r_thigh" in each.data.bones
+                                 else "Enemy2"])
+    two_back = os.path.join(out_dir, "two_holders_back.4ds")
+    export_op(two_back)
+    parents = ({name: parent for name, parent, _p in frames_of(two_back)}
+               if os.path.isfile(two_back) else {})
+    names = {name: index for index, (name, _p, _q)
+             in enumerate(frames_of(two_back), start=1)} if parents else {}
+    check("joints on two Models are told to be separated before each is hung "
+          "back, and that puts them back",
+          len(told) == 2
+          and all("Separate Bones" in (p[2] or "") for p in told)
+          and any("'Enemy2'" in (p[2] or "") for p in told)
+          and bool(parents) and parents.get("r_thigh") == names.get("Enemy1")
+          and parents.get("l_thigh") == names.get("Enemy2"),
+          f"{[(p[1][:40], p[2]) for p in told]}; written {parents}")
+
+    # A skinned body hung from a Model comes in off it, with nothing said
+    # until now; hanging its armature back as told writes the character
+    # exactly as Tommy on his own is written, on the Model. (No export gives
+    # Tommy back to the bit: a morph region's vertices come back sorted, a
+    # known deviation, and the skin's figures move in the last float step.)
+    import dataclasses
+
+    def figures(path, drop_first=False):
+        """Every value of the file, a frame's ids counted without a first
+        frame that is dropped."""
+        doc = codec4.read_file(path)
+        if drop_first:
+            del doc.frames[0]
+            for frame in doc.frames:
+                if frame.parent_id:
+                    frame.parent_id -= 1
+                if frame.geometry is not None and frame.geometry.instance_id:
+                    frame.geometry.instance_id -= 1
+                if frame.target is not None:
+                    frame.target.links = [link - 1
+                                          for link in frame.target.links]
+        flat = {}
+
+        def walk(value, where):
+            if dataclasses.is_dataclass(value):
+                for each in dataclasses.fields(value):
+                    walk(getattr(value, each.name), f"{where}.{each.name}")
+            elif isinstance(value, (list, tuple)):
+                flat[where + "#"] = len(value)
+                for index, item in enumerate(value):
+                    walk(item, f"{where}[{index}]")
+            else:
+                flat[where] = value
+        walk(doc, "")
+        flat.pop(".timestamp", None)
+        return flat
+
+    def apart(first, second):
+        """The keys that differ, and how far the furthest figure is off."""
+        keys = [key for key in set(first) | set(second)
+                if first.get(key) != second.get(key)]
+        unlike = [key for key in keys
+                  if not (isinstance(first.get(key), float)
+                          and isinstance(second.get(key), float))]
+        furthest = max([abs(first[key] - second[key]) for key in keys
+                        if key not in unlike] or [0.0])
+        return unlike, furthest
+
+    doc = codec4.read_file(tommy)
+    for frame in doc.frames:
+        if frame.parent_id:
+            frame.parent_id += 1
+        if frame.geometry is not None and frame.geometry.instance_id:
+            frame.geometry.instance_id += 1
+        if frame.target is not None:
+            frame.target.links = [link + 1 for link in frame.target.links]
+    body = next(f for f in doc.frames if f.name == "base")
+    body.parent_id = 1
+    doc.frames.insert(0, model("Enemy", (47.9, 0.3, 383.2)))
+    held_body = os.path.join(out_dir, "held_body.4ds")
+    codec4.write_file(doc, held_body)
+    fresh_scene()
+    import_op(tommy)
+    tommy_back = os.path.join(out_dir, "tommy_back.4ds")
+    export_op(tommy_back)
+    fresh_scene()
+    _outcome, said = heard(lambda: import_op(held_body))
+    told = [p for p in problems(said)
+            if p[0] == "WARNING" and "'base'" in p[1] and "'Enemy'" in p[1]]
+    armature = next(o for o in scene.objects if o.type == "ARMATURE")
+    hang(armature, scene.objects["Enemy"])
+    body_back = os.path.join(out_dir, "held_body_back.4ds")
+    export_op(body_back)
+    unlike, furthest = (["<not written>"], 0.0)
+    holder = []
+    if os.path.isfile(body_back) and os.path.isfile(tommy_back):
+        holder = frames_of(body_back)[:2]
+        unlike, furthest = apart(figures(body_back, drop_first=True),
+                                 figures(tommy_back))
+    check("a skinned body hung from a Model says it comes in off it, and its "
+          "fix writes the character on the Model exactly as it stands alone",
+          len(told) == 1 and bool(told[0][2])
+          and f"'{armature.name}'" in told[0][2]
+          and "Without Inverse" in told[0][2]
+          and holder == [("Enemy", 0, (47.9, 0.3, 383.2)),
+                         ("base", 1, frames_of(tommy)[0][2])]
+          and not unlike and furthest < 1e-5,
+          f"{told}; first frames {holder}; differing {unlike[:4]}, "
+          f"furthest figure off by {furthest:.2g}")
+
+
+def run_materials_lods_checks(models_dir, out_dir):
+    """Materials and levels of detail: what the export says, and what it writes.
+
+    Levels whose distances leave one never drawn, names that look like levels
+    and are not, a level standing off its base and what hangs from one, faces
+    past the last material slot, textures the game cannot find or will not
+    see change, a texture shown only through Blender's nodes, a material's own
+    nodes kept when the preview is built, and the material line in words.
+    """
+    import contextlib
+    import io
+
+    os.makedirs(out_dir, exist_ok=True)
+    read_file = ls3d_module("4ds.codec").read_file
+    materials_module = ls3d_module("4ds.materials")
+    export_materials = ls3d_module("4ds.export_materials")
+    describe = ls3d_module("common.describe")
+
+    def said(run):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            run()
+        return buffer.getvalue()
+
+    def exported(name):
+        path = os.path.join(out_dir, name)
+        if os.path.exists(path):
+            os.remove(path)
+        text = said(lambda: export_op(path))
+        return text, (path if os.path.exists(path) else None)
+
+    def checked():
+        return said(lambda: bpy.ops.ls3d.check_scene())
+
+    def cube(name, location=(0.0, 0.0, 0.0), size=1.0, link=True):
+        mesh = bpy.data.meshes.new(name)
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=size * 2.0)
+        bm.to_mesh(mesh)
+        bm.free()
+        obj = bpy.data.objects.new(name, mesh)
+        obj.location = location
+        if link:
+            bpy.context.scene.collection.objects.link(obj)
+        return obj
+
+    def bmp(path, color):
+        """An 8 x 8 24-bit BMP of one color, the kind the game reads."""
+        width = height = 8
+        row = bytes(color[::-1]) * width
+        pixels = row * height
+        header = struct.pack("<2sIHHI", b"BM", 54 + len(pixels), 0, 0, 54)
+        info = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0,
+                           len(pixels), 2835, 2835, 0, 0)
+        with open(path, "wb") as handle:
+            handle.write(header + info + pixels)
+
+    def frame_named(doc, name):
+        return next((f for f in doc.frames if f.name == name), None)
+
+    # ── levels of detail: distances ──────────────────────────────────────────
+    def lod_chain(distances):
+        fresh_scene()
+        for level, meters in enumerate(distances):
+            name = "car" if level == 0 else f"car_lod{level}"
+            cube(name).ls3d_lod_distance_m = meters
+
+    lod_chain((0.0, 30.0, 60.0))
+    text, _path = exported("ml_lod_0_30_60.4ds")
+    check("materials_lods: a base drawn up to 0 m with levels is never shown",
+          "'car' has levels of detail but is itself drawn up to 0 m, so the "
+          "game never shows it." in text, text[-600:])
+    check("materials_lods: a last level with a distance stops the model there",
+          "The last level of 'car', 'car_lod2', is drawn up to 60 m, so beyond "
+          "60 m 'car' is not drawn at all." in text
+          and "Set the distance of 'car_lod2' to 0" in text, text[-600:])
+
+    lod_chain((50.0, 20.0, 0.0))
+    text, _path = exported("ml_lod_50_20_0.4ds")
+    # Distances that rise to a last 0, as every model in the game has them,
+    # are what the levels are for, and nothing is said about them.
+    lod_chain((10.0, 30.0, 0.0))
+    rising, _path = exported("ml_lod_10_30_0.4ds")
+    check("materials_lods: a level within an earlier one's reach is never "
+          "shown, and rising distances say nothing",
+          "'car_lod1' is drawn up to 20 m, but 'car' before it already reaches "
+          "50 m, so the game never shows 'car_lod1'." in text
+          and "drawn up to" not in rising and "Export OK" in rising,
+          text[-600:] + rising[-300:])
+
+    # ── levels of detail: names ──────────────────────────────────────────────
+    fresh_scene()
+    cube("car").ls3d_lod_distance_m = 40.0
+    cube("car_LOD1")
+    text, _path = exported("ml_lod_capital.4ds")
+    check("materials_lods: a capitalized level is said to be a mesh of its own",
+          "'car_LOD1' looks like a level of detail of 'car', but LOD names are "
+          "lower case" in text and "Rename it to 'car_lod1'." in text,
+          text[-600:])
+
+    fresh_scene()
+    cube("van")
+    cube("van_lod1")
+    cube("van_lod3")
+    text, _path = exported("ml_lod_gap.4ds")
+    check("materials_lods: a gap names what is written on its own, and the "
+          "rename",
+          "'van' has no _lod2, so 'van_lod3' is not taken as one of its levels "
+          "and is written as a mesh of its own" in text
+          and "Rename 'van_lod3' to 'van_lod2'." in text
+          and "not exported" not in text, text[-600:])
+
+    fresh_scene()
+    cube("car")
+    for level in range(1, 11):
+        cube(f"car_lod{level}")
+    text = checked()
+    check("materials_lods: an eleventh level is refused",
+          "'car_lod10' would be the 11th level of 'car'" in text
+          and "Check FAILED" in text, text[-600:])
+
+    fresh_scene()
+    cube("wheel_lod1")
+    text = checked()
+    check("materials_lods: a level with no base mesh is said",
+          "'wheel_lod1' is named as a level of 'wheel', and there is no "
+          "'wheel'" in text and "add its base mesh 'wheel'" in text,
+          text[-600:])
+
+    fresh_scene()
+    base = cube("base", link=False)
+    level = cube("base_lod1")
+    level.parent = base
+    text = checked()
+    check("materials_lods: a level whose base is not in the scene is refused",
+          "'base_lod1' is named as level 1 of 'base', but 'base' is not in "
+          "this scene" in text and "Check FAILED" in text, text[-600:])
+
+    # ── levels of detail: placement, and what hangs from a level ────────────
+    fresh_scene()
+    bus = cube("bus", location=(10.0, 0.0, 0.0))
+    bus.ls3d_lod_distance_m = 20.0
+    bus_lod = cube("bus_lod1", location=(15.0, 0.0, 0.0))
+    bus_lod.rotation_euler = (0.0, 0.0, math.radians(90.0))
+    exhaust = bpy.data.objects.new("exhaust", None)
+    exhaust.empty_display_type = "CUBE"
+    bpy.context.scene.collection.objects.link(exhaust)
+    exhaust.location = (16.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    exhaust.parent = bus_lod
+    exhaust.matrix_parent_inverse = bus_lod.matrix_world.inverted()
+    bpy.context.view_layer.update()
+    text, path = exported("ml_lod_moved.4ds")
+    doc = read_file(path) if path else None
+    bus_frame = frame_named(doc, "bus") if doc else None
+    exhaust_frame = frame_named(doc, "exhaust") if doc else None
+    moved = None
+    if bus_frame is not None and len(bus_frame.geometry.lods) == 2:
+        vertices = bus_frame.geometry.lods[1].vertices
+        moved = sum(v.position[0] for v in vertices) / len(vertices)
+    check("materials_lods: a level off its base is drawn where it stands",
+          moved is not None and abs(moved - 5.0) < 1e-4, f"mean x {moved}")
+    bus_id = doc.frames.index(bus_frame) + 1 if bus_frame else None
+    placed = exhaust_frame.position if exhaust_frame else None
+    check("materials_lods: what hangs from a level hangs from its base",
+          exhaust_frame is not None and exhaust_frame.parent_id == bus_id
+          and placed is not None
+          and all(abs(a - b) < 1e-4 for a, b in zip(placed, (6.0, 0.0, 0.0))),
+          f"parent {exhaust_frame.parent_id if exhaust_frame else None} "
+          f"of bus {bus_id}, at {placed}")
+
+    # A level standing on its base the way an import hangs it: what hangs
+    # from it goes out with its own numbers, to the bit.
+    fresh_scene()
+    van = cube("van", location=(3.0, 4.0, 0.0))
+    van.ls3d_lod_distance_m = 20.0
+    van_lod = cube("van_lod1")
+    van_lod.parent = van
+    pipe = bpy.data.objects.new("pipe", None)
+    pipe.empty_display_type = "CUBE"
+    bpy.context.scene.collection.objects.link(pipe)
+    pipe.parent = van_lod
+    pipe.location = (0.1, 0.2, 0.3)
+    bpy.context.view_layer.update()
+    text, path = exported("ml_lod_child_exact.4ds")
+    doc = read_file(path) if path else None
+    pipe_frame = frame_named(doc, "pipe") if doc else None
+    van_frame = frame_named(doc, "van") if doc else None
+    wanted = struct.unpack("<3f", struct.pack("<3f", 0.1, 0.3, 0.2))
+    check("materials_lods: what hangs from a level on its base keeps its "
+          "numbers",
+          pipe_frame is not None and van_frame is not None
+          and pipe_frame.parent_id == doc.frames.index(van_frame) + 1
+          and tuple(pipe_frame.position) == wanted,
+          f"{pipe_frame.position if pipe_frame else None} against {wanted}")
+
+    # Far from the origin, a level put on its base - parented where it stood
+    # (Ctrl+P), or set to the base's place - lands a step of single
+    # precision off it, a tenth of a millimeter there. It goes out as it is,
+    # to the bit; one a millimeter or half a meter off is brought over.
+    from mathutils import Vector
+
+    def far_level(name, parented, off):
+        fresh_scene()
+        base = cube("crate", location=(1523.71, -873.23, 12.93))
+        base.rotation_euler = (0.31, 0.2, 1.1)
+        level = cube("crate_lod1", size=0.95)
+        bpy.context.view_layer.update()
+        level.matrix_world = base.matrix_world.copy()
+        if off:
+            level.location = (level.location + base.matrix_world.to_3x3()
+                              @ Vector((off, 0.0, 0.0)))
+        bpy.context.view_layer.update()
+        if parented:
+            with bpy.context.temp_override(
+                    active_object=base, object=base,
+                    selected_objects=[level, base],
+                    selected_editable_objects=[level, base]):
+                bpy.ops.object.parent_set(type="OBJECT", keep_transform=False)
+            bpy.context.view_layer.update()
+        own = {(v.co.x, v.co.z, v.co.y) for v in level.data.vertices}
+        _text, path = exported(name)
+        doc = read_file(path) if path else None
+        frame = frame_named(doc, "crate") if doc else None
+        if frame is None or len(frame.geometry.lods) != 2:
+            return own, None
+        return own, [tuple(v.position) for v in frame.geometry.lods[1].vertices]
+
+    as_is = []
+    for parented in (True, False):
+        own, written = far_level(f"ml_lod_far_on_{parented}.4ds", parented, 0.0)
+        as_is.append(written is not None and set(written) == own)
+    brought = []
+    for off in (0.001, 0.5):
+        own, written = far_level(f"ml_lod_far_off_{off}.4ds", True, off)
+        middle = (None if not written else
+                  (max(p[0] for p in written) + min(p[0] for p in written))
+                  / 2.0)
+        brought.append(middle is not None and abs(middle - off) < 3e-4)
+    check("materials_lods: far from the origin, a level on its base goes out "
+          "as it is, and one off it by a millimeter is brought over",
+          all(as_is) and all(brought), f"as is {as_is}, brought {brought}")
+
+    # A level mirrored against its base is brought over the right way out:
+    # Blender draws it so, and the game is to draw it the same.
+    fresh_scene()
+    cube("car")
+    mirrored = cube("car_lod1", location=(0.5, 0.0, 0.0), size=0.8)
+    mirrored.scale = (-1.0, 1.0, 1.0)
+    bpy.context.view_layer.update()
+    shown = [mirrored.matrix_world @ v.co for v in mirrored.data.vertices]
+    text, path = exported("ml_lod_mirrored.4ds")
+    fresh_scene()
+    if path:
+        import_op(path)
+    back = bpy.data.objects.get("car_lod1")
+    inward = None
+    span = None
+    if back is not None:
+        bpy.context.view_layer.update()
+        world = back.matrix_world
+        points = [world @ v.co for v in back.data.vertices]
+        middle = sum(points, Vector()) / len(points)
+        back.data.calc_loop_triangles()
+        inward = 0
+        for tri in back.data.loop_triangles:
+            a, b, c = (points[i] for i in tri.vertices)
+            if (b - a).cross(c - a).dot((a + b + c) / 3.0 - middle) < 0.0:
+                inward += 1
+        span = (round(min(p.x for p in points), 4),
+                round(max(p.x for p in points), 4))
+    check("materials_lods: a mirrored level is written where it stands and "
+          "the right way out",
+          inward == 0
+          and span == (round(min(p.x for p in shown), 4),
+                       round(max(p.x for p in shown), 4)),
+          f"{inward} triangle(s) wound inward, x from {span}")
+
+    # ── faces past the last material slot ────────────────────────────────────
+    fresh_scene()
+    beyond = cube("beyond")
+    beyond.data.materials.append(materials_module.new_material("beyond_mat"))
+    beyond.data.polygons[0].material_index = 4
+    beyond.data.polygons[1].material_index = 4
+    text, _path = exported("ml_past_slot.4ds")
+    check("materials_lods: faces past the last slot are said",
+          "4 triangle(s) of 'beyond' use material slot 5, and it has only 1 "
+          "slot(s)" in text, text[-600:])
+
+    # ── the material line ────────────────────────────────────────────────────
+    lines = [line for line in text.splitlines() if "[Mat " in line]
+    check("materials_lods: the material line names its switches in words",
+          lines and all("0x" not in line for line in lines)
+          and "Use Diffuse Texture" in lines[0], "; ".join(lines))
+    check("materials_lods: a material with nothing on says so",
+          describe.material_line("MAT1", 0) == "'MAT1' no texture; no flags set",
+          describe.material_line("MAT1", 0))
+
+    # ── textures ─────────────────────────────────────────────────────────────
+    textures = os.path.join(out_dir, "ml_textures")
+    shutil.rmtree(textures, ignore_errors=True)
+    for sub in ("a", "b", "maps", "empty"):
+        os.makedirs(os.path.join(textures, sub))
+    saved_folder = export_materials.texture_folder
+
+    def textured(material_name, image, flags=C.MTL_DIFFUSE_ENABLE):
+        material = materials_module.new_material(material_name)
+        material.ls3d_material_flags = _to_signed(flags)
+        material.ls3d_diffuse_tex = image
+        return material
+
+    def on_cube(*materials):
+        obj = cube("crate")
+        for material in materials:
+            obj.data.materials.append(material)
+        for index, polygon in enumerate(obj.data.polygons):
+            polygon.material_index = index % len(materials)
+        return obj
+
+    try:
+        # Shown only through Blender's own nodes.
+        fresh_scene()
+        plank = os.path.join(textures, "a", "PLANK.BMP")
+        bmp(plank, (200, 120, 40))
+        material = bpy.data.materials.new("Planks")
+        tree = material.node_tree
+        node = tree.nodes.new("ShaderNodeTexImage")
+        node.image = bpy.data.images.load(plank)
+        principled = next(n for n in tree.nodes
+                          if n.bl_idname == "ShaderNodeBsdfPrincipled")
+        tree.links.new(node.outputs["Color"], principled.inputs["Base Color"])
+        on_cube(material)
+        text = checked()
+        check("materials_lods: a texture shown only through nodes is said",
+              "Material 'Planks' shows the image 'PLANK.BMP' through Blender's "
+              "own nodes, but its 4DS Diffuse Texture is empty" in text,
+              text[-600:])
+
+        # Made in Blender and never saved.
+        fresh_scene()
+        export_materials.texture_folder = lambda: None
+        on_cube(textured("crate_new", bpy.data.images.new("CRATE.BMP", 8, 8)))
+        text = checked()
+        check("materials_lods: an image never saved is said",
+              "'CRATE.BMP' was made in Blender and never saved" in text,
+              text[-600:])
+
+        # Found outside the texture folder, and pointing nowhere.
+        fresh_scene()
+        wood_a = os.path.join(textures, "a", "WOOD.BMP")
+        bmp(wood_a, (180, 30, 30))
+        maps = os.path.join(textures, "maps")
+        export_materials.texture_folder = lambda: maps
+        on_cube(textured("wood", bpy.data.images.load(wood_a)))
+        text = checked()
+        shutil.copyfile(wood_a, os.path.join(maps, "WOOD.BMP"))
+        there = checked()
+        check("materials_lods: a texture outside the texture folder is said, "
+              "and not once it is there",
+              "'WOOD.BMP' is not in the texture folder set in the add-on's "
+              "preferences" in text
+              and "Copy WOOD.BMP into the game's maps folder." in text
+              and "is not in the texture folder" not in there,
+              text[-600:] + there[-300:])
+
+        fresh_scene()
+        nowhere = bpy.data.images.new("NOWHERE.BMP", 8, 8)
+        nowhere.source = "FILE"
+        nowhere.filepath = os.path.join(textures, "gone", "NOWHERE.BMP")
+        on_cube(textured("planks", nowhere))
+        text = checked()
+        check("materials_lods: the missing-texture fix offers only the copy",
+              "Copy NOWHERE.BMP into the game's maps folder." in text
+              and "point the image at the file" not in text, text[-600:])
+
+        # Two different files with one name.
+        fresh_scene()
+        export_materials.texture_folder = lambda: None
+        wood_b = os.path.join(textures, "b", "WOOD.BMP")
+        bmp(wood_b, (30, 160, 30))
+        pine = textured("pine", bpy.data.images.load(wood_a))
+        oak = textured("oak", bpy.data.images.load(wood_b, check_existing=False))
+        on_cube(pine, oak)
+        text = checked()
+        fresh_scene()
+        shared = bpy.data.images.load(wood_a)
+        on_cube(textured("pine", shared), textured("oak", shared))
+        twice = checked()
+        # The materials go into the table, and are looked at, by name.
+        check("materials_lods: two different files of one name are said, "
+              "and one file used twice is not",
+              "Materials 'oak' and 'pine' use two different images that are "
+              "both called WOOD.BMP (one in 'b', one in 'a')" in text
+              and "two different images" not in twice,
+              text[-600:] + twice[-300:])
+
+        # A presaved copy older than its texture.
+        fresh_scene()
+        cached = os.path.join(maps, "CACHED.BMP")
+        copy = os.path.join(maps, "CACHED_7.DX1")
+        bmp(cached, (10, 10, 200))
+        with open(copy, "wb") as handle:
+            handle.write(b"DXT\0" + bytes(32))
+        stamp = os.stat(cached).st_mtime
+        os.utime(copy, (stamp - 3600.0, stamp - 3600.0))
+        export_materials.texture_folder = lambda: maps
+        on_cube(textured("cached", bpy.data.images.load(cached)))
+        text = checked()
+        os.utime(copy, (stamp + 3600.0, stamp + 3600.0))
+        newer = checked()
+        check("materials_lods: a presaved copy older than its texture is said, "
+              "and a newer one is not",
+              "'CACHED.BMP' has changed since the game saved a converted copy "
+              "of it in the maps folder (CACHED_7.DX1)" in text
+              and "Delete CACHED_7.DX1" in text
+              and "converted copy" not in newer, text[-600:] + newer[-300:])
+    finally:
+        export_materials.texture_folder = saved_folder
+
+    # ── a material's own nodes survive the preview ──────────────────────────
+    fresh_scene()
+    material = bpy.data.materials.new("hand_made")
+    tree = material.node_tree
+    wood_node = tree.nodes.new("ShaderNodeTexImage")
+    wood_node.label = "my wood"
+    grime = tree.nodes.new("ShaderNodeTexNoise")
+    grime.label = "my grime"
+    # An output for one renderer only would be drawn there over the preview.
+    for node in tree.nodes:
+        if node.bl_idname == "ShaderNodeOutputMaterial":
+            node.target = "CYCLES"
+    material.ls3d_diffuse_tex = bpy.data.images.load(wood_a)
+    labels = {node.label for node in material.node_tree.nodes}
+    output = next((n for n in material.node_tree.nodes
+                   if n.label == materials_module.NL_OUTPUT), None)
+    targets = {n.target for n in material.node_tree.nodes
+               if n.bl_idname == "ShaderNodeOutputMaterial"}
+    # Blender's own starting pair, on a material nobody has touched, is not
+    # anybody's work and goes.
+    fresh = bpy.data.materials.new("plain_new")
+    fresh.ls3d_diffuse_tex = bpy.data.images.load(wood_a)
+    leftovers = [n.label or n.name for n in fresh.node_tree.nodes
+                 if not n.label.startswith("LS3D_")]
+    check("materials_lods: setting a texture slot keeps the material's own "
+          "nodes, and drops Blender's starting pair",
+          "my wood" in labels and "my grime" in labels
+          and getattr(materials_module, "NL_KEPT", None) in labels
+          and output is not None and output.is_active_output
+          and targets == {"ALL"} and not leftovers,
+          f"{len(labels)} labels, outputs for {sorted(targets)}, "
+          f"left on a new material: {leftovers}")
+    fresh_scene()
+
+
+def run_characters_checks(models_dir, out_dir):
+    """Characters: binding, weights, skeleton, morphs and names, each said
+    once, in words, with a fix that works.
+
+    Every check here once came out wrong: a body with no Armature modifier,
+    a renamed or deleted vertex group, or a weight off by a little gave one
+    error per vertex, dozens of them, with the cause out of sight; a Biped's
+    paint was said to follow the mesh while the boxes weighted it; a
+    character split by Selected Objects Only, a body left in a collection
+    outside the scene, or an armature parented to its own mesh went out
+    wrong or was told something untrue; a morph target naming a missing
+    shape key was written as the basis, and a level without shape keys moved
+    every later level's shapes onto the wrong mesh; letters outside the
+    model's code page became question marks; two frames of one name, a
+    name ending in '.001', a pose's scale and a hand-typed animated count
+    went out without a word.
+    """
+    import contextlib
+    import io as _io
+
+    print("\n=== characters ===")
+    tommy_path = os.path.join(models_dir, "Tommy.4ds")
+    if not os.path.isfile(tommy_path):
+        check("characters (Tommy.4ds is needed)", False, tommy_path)
+        return
+    os.makedirs(out_dir, exist_ok=True)
+    validation = ls3d_module("4ds.validation")
+    exporter_module = ls3d_module("4ds.exporter")
+
+    def heard(call):
+        buffer = _io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            try:
+                outcome = call()
+            except RuntimeError as error:
+                outcome = {"REFUSED"}
+                print(f"RuntimeError: {error}")
+        return outcome, buffer.getvalue()
+
+    def errors(said):
+        return [line for line in said.splitlines() if "ERROR:" in line]
+
+    def warnings(said):
+        return [line for line in said.splitlines() if "WARNING:" in line]
+
+    def fix_after(said, needle):
+        """The "To fix" line printed straight after the line holding
+        *needle*, or ""."""
+        lines = said.splitlines()
+        for at, line in enumerate(lines[:-1]):
+            if needle in line and "To fix:" in lines[at + 1]:
+                return lines[at + 1]
+        return ""
+
+    def check_scene():
+        return heard(lambda: bpy.ops.ls3d.check_scene())
+
+    def export_to(name, **options):
+        path = os.path.join(out_dir, name)
+        if os.path.exists(path):
+            os.remove(path)
+        outcome, said = heard(lambda: getattr(bpy.ops.export_scene, "4ds")(
+            filepath=path, **options))
+        return outcome, said, path
+
+    def drop_collections():
+        for collection in list(bpy.data.collections):
+            if collection.name in ("Away", "Elsewhere"):
+                bpy.data.collections.remove(collection)
+
+    def tommy():
+        fresh_scene()
+        drop_collections()
+        heard(lambda: import_op(tommy_path))
+        return (bpy.data.objects["base"], bpy.data.objects["base_Armature"])
+
+    def select_only(*objects):
+        for obj in bpy.context.view_layer.objects:
+            obj.select_set(obj in objects)
+        if objects:
+            bpy.context.view_layer.objects.active = objects[0]
+
+    def weights_of(obj):
+        return hashlib.sha1(repr(sorted(
+            (vertex.index, entry.group, round(entry.weight, 7))
+            for vertex in obj.data.vertices
+            for entry in vertex.groups)).encode()).hexdigest()
+
+    def press_fix_weights(obj):
+        """Fix Weights on *obj*: what it did, and whether the weights moved."""
+        select_only(obj)
+        before = weights_of(obj)
+        outcome, said = heard(lambda: bpy.ops.ls3d.fix_weights())
+        return outcome, weights_of(obj) != before, said
+
+    def is_visual(obj, visual_type):
+        obj.ls3d_frame_type = str(C.FRAME_VISUAL)
+        obj.visual_type = str(visual_type)
+
+    def cube(name, location=(0.0, 0.0, 0.0), size=0.2):
+        bpy.ops.mesh.primitive_cube_add(size=size, location=location)
+        made = bpy.context.object
+        made.name = name
+        made.data.name = name
+        return made
+
+    def morph_cube(name, keys, group_targets, location=(0.0, 0.0, 0.0)):
+        """A Morph cube with shape keys *keys* and one morph group 'G'."""
+        made = cube(name, location)
+        is_visual(made, C.VISUAL_MORPH)
+        for index, key in enumerate(keys):
+            block = made.shape_key_add(name=key, from_mix=False)
+            if index:
+                for point in block.data:
+                    point.co.z += 0.1 * index
+        if group_targets is not None:
+            group = made.ls3d_morph_groups.add()
+            group.name = "G"
+            for key in group_targets:
+                group.targets.add().shape_key_name = key
+        return made
+
+    def keyed_sphere(name, keys):
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8,
+                                             radius=0.2)
+        made = bpy.context.object
+        made.name = name
+        for index, key in enumerate(keys):
+            block = made.shape_key_add(name=key, from_mix=False)
+            if index:
+                for point in block.data:
+                    point.co.z += 0.1 * index
+        return made
+
+    # ── the binding: said once, and Fix Weights stays its hand ─────────────
+    # What an untouched character says, so the checks below know the
+    # message they look for comes from the change made, not from Tommy.
+    skin, rig = tommy()
+    plain, plain_said = check_scene()
+    untouched = (plain == {"FINISHED"} and not errors(plain_said)
+                 and all("texture" in line for line in warnings(plain_said)))
+
+    skin.modifiers.remove(skin.modifiers[0])
+    outcome, said = check_scene()
+    found = errors(said)
+    fixed, moved, _said = press_fix_weights(skin)
+    check("a body parented to its armature with no Armature modifier is "
+          "refused once, naming the modifier, and Fix Weights leaves it be",
+          untouched and outcome == {"CANCELLED"} and len(found) == 1
+          and "has no Armature modifier" in found[0]
+          and "Add Modifier > Deform > Armature" in fix_after(
+              said, "has no Armature modifier")
+          and not re.search(r"vertex \d", said) and not moved
+          and fixed in ({"CANCELLED"}, {"REFUSED"}),
+          f"{outcome}, {len(found)} error(s): "
+          f"{[line[:90] for line in found[:2]]}; Fix Weights {fixed}, "
+          f"weights moved {moved}")
+
+    skin, rig = tommy()
+    skin.modifiers[0].object = None
+    outcome, said = check_scene()
+    found = errors(said)
+    check("a body whose Armature modifier has no Object set is refused once, "
+          "naming the Object to set",
+          outcome == {"CANCELLED"} and len(found) == 1
+          and "has no Object set" in found[0]
+          and "to 'base_Armature'" in fix_after(said, "has no Object set"),
+          f"{outcome}, {len(found)} error(s): "
+          f"{[line[:110] for line in found[:2]]}")
+
+    skin, rig = tommy()
+    skin.vertex_groups.remove(skin.vertex_groups["base"])
+    outcome, said = check_scene()
+    found = errors(said)
+    fixed, moved, _said = press_fix_weights(skin)
+    check("an Armature modifier naming a vertex group the body no longer has "
+          "is refused once, naming it, and Fix Weights leaves it be",
+          outcome == {"CANCELLED"} and len(found) == 1
+          and "names 'base', and 'base' has no vertex group" in found[0]
+          and not moved and fixed in ({"CANCELLED"}, {"REFUSED"}),
+          f"{outcome}, {len(found)} error(s): "
+          f"{[line[:110] for line in found[:2]]}; Fix Weights {fixed}")
+
+    skin, rig = tommy()
+    skin.modifiers[0].vertex_group = ""
+    outcome, said = check_scene()
+    found = errors(said)
+    check("a body whose modifier lets go of the share group is told to name "
+          "it again, once",
+          outcome == {"CANCELLED"} and len(found) == 1
+          and "vertex group 'base'" in found[0]
+          and "Set the Vertex Group field" in fix_after(said, "vertex group "
+                                                        "'base'"),
+          f"{outcome}, {[line[:110] for line in found[:2]]}")
+
+    skin, rig = tommy()
+    skin.modifiers[0].vertex_group = "back1"
+    outcome, said = check_scene()
+    found = errors(said)
+    check("a share group that is also a joint's is refused once",
+          outcome == {"CANCELLED"} and len(found) == 1
+          and "One group cannot be both" in found[0],
+          f"{outcome}, {len(found)} error(s): "
+          f"{[line[:90] for line in found[:3]]}")
+
+    # ── weights: one message a rule, the vertices in the console ───────────
+    skin, rig = tommy()
+    skin.vertex_groups["l_hand"].name = "hand_L"
+    outcome, said = check_scene()
+    found = errors(said)
+    fixed, moved, _said = press_fix_weights(skin)
+    check("a renamed vertex group is named once as the cause of the weights "
+          "it leaves short, with the joint it belongs on, and Fix Weights "
+          "refuses to hand its weight to the body",
+          outcome == {"CANCELLED"} and len(found) == 1
+          and "44 vertices" in found[0] and "'hand_L'" in found[0]
+          and "'hand_L' to 'l_hand'" in fix_after(said, "'hand_L', which")
+          and not moved and fixed in ({"CANCELLED"}, {"REFUSED"}),
+          f"{outcome}, {[line[:120] for line in found[:2]]}; Fix Weights "
+          f"{fixed}, moved {moved}")
+
+    # Two meshes pressed together, one with a total Fix Weights can settle
+    # and one it has to refuse: the refusal leaves both as they were, since
+    # a cancelled operator keeps no undo step to take the first one back.
+    fresh_scene()
+    heard(lambda: bpy.ops.ls3d.add_character_skeleton())
+    skeleton = bpy.data.objects["base_Armature"]
+    bodies = []
+    for number, name in enumerate(("body_a", "body_b")):
+        body = cube(name, (number * 0.5, 0.0, 1.0), 0.3)
+        is_visual(body, C.VISUAL_SINGLEMESH)
+        body.parent = skeleton
+        body.matrix_parent_inverse = skeleton.matrix_world.inverted()
+        body.modifiers.new("Armature", "ARMATURE").object = skeleton
+        back = body.vertex_groups.new(name="back1")
+        back.add([vertex.index for vertex in body.data.vertices], 1.0,
+                 "REPLACE")
+        back.add([0], 0.5, "REPLACE")
+        bodies.append(body)
+    bodies[1].vertex_groups.new(name="stray").add([0], 0.5, "REPLACE")
+    select_only(*bodies)
+    before = [weights_of(body) for body in bodies]
+    pressed, said = heard(lambda: bpy.ops.ls3d.fix_weights())
+    after = [weights_of(body) for body in bodies]
+    check("Fix Weights refusing one of the selected meshes leaves every one "
+          "as it was",
+          pressed in ({"CANCELLED"}, {"REFUSED"}) and before == after
+          and "'stray'" in said,
+          f"{pressed}, changed: "
+          f"{[body.name for body, a, b in zip(bodies, before, after) if a != b]}")
+
+    skin, rig = tommy()
+    thigh = skin.vertex_groups["l_thigh"]
+    on_thigh = [vertex.index for vertex in skin.data.vertices
+                if any(entry.group == thigh.index and entry.weight > 0.0
+                       for entry in vertex.groups)]
+    thigh.add(on_thigh, 0.3, "REPLACE")
+    outcome, said = check_scene()
+    found = errors(said)
+    listed = [line for line in said.splitlines()
+              if re.search(r"\]\s+vertex \d+: ", line)]
+    check("weights that do not add up give one error with the count, and "
+          "every vertex in the console",
+          outcome == {"CANCELLED"} and len(found) == 1
+          and "42 vertices" in found[0] and "vertex 552" in found[0]
+          and len(listed) == 42
+          and "Press Fix Weights in the 4DS Model tab." in fix_after(
+              said, "42 vertices"),
+          f"{outcome}, {len(found)} error(s), {len(listed)} listed: "
+          f"{[line[:120] for line in found[:2]]}")
+
+    # Vertex 0 is shared between 'back1' and the body itself.
+    skin, rig = tommy()
+    skin.vertex_groups["r_thigh"].add([0], 0.2, "REPLACE")
+    skin.vertex_groups["l_thigh"].add([0], 0.2, "REPLACE")
+    outcome, said = check_scene()
+    crowded = [line for line in errors(said)
+               if "more than 2 joint influences" in line]
+    check("a vertex on too many joints is said once, the body's own share "
+          "said as that",
+          outcome == {"CANCELLED"} and len(crowded) == 1
+          and "1 vertex has more than 2" in crowded[0]
+          and "kept with the mesh frame" in crowded[0]
+          and "on 'base'" not in crowded[0],
+          f"{outcome}, {[line[:220] for line in crowded]}")
+
+    # ── a Biped's paint ────────────────────────────────────────────────────
+    biped_names = {
+        "back1": "Bip01 Spine", "back2": "Bip01 Spine1",
+        "back3": "Bip01 Spine2", "neck": "Bip01 Head",
+        "l_shoulder": "Bip01 L Clavicle", "l_arm": "Bip01 L UpperArm",
+        "l_elbow": "Bip01 L Forearm", "l_hand": "Bip01 L Hand",
+        "r_shoulder": "Bip01 R Clavicle", "r_arm": "Bip01 R UpperArm",
+        "r_elbow": "Bip01 R Forearm", "r_hand": "Bip01 R Hand",
+        "l_thigh": "Bip01 L Thigh", "l_shin": "Bip01 L Calf",
+        "l_foot": "Bip01 L Foot", "r_thigh": "Bip01 R Thigh",
+        "r_shin": "Bip01 R Calf", "r_foot": "Bip01 R Foot"}
+    skin, rig = tommy()
+    for group in skin.vertex_groups:
+        if group.name in biped_names:
+            group.name = biped_names[group.name]
+    outcome, said = check_scene()
+    biped = [line for line in warnings(said) if "3ds Max Biped" in line]
+    pairs = [line for line in said.splitlines()
+             if re.search(r"'Bip01 [^']+' to '[a-z_0-9]+'$", line.strip())]
+    check("paint on a Biped's bone names says the influence boxes weight the "
+          "body instead, with every rename in the console",
+          outcome == {"FINISHED"} and len(biped) == 1
+          and "696 vertices" in biped[0]
+          and "influence boxes instead" in biped[0]
+          and "follow the mesh" not in said and len(pairs) == 18,
+          f"{outcome}, {[line[:160] for line in biped]}, {len(pairs)} listed")
+
+    skin, rig = tommy()
+    skin.vertex_groups["l_elbow"].name = "Bip01 L Forearm"
+    outcome, said = check_scene()
+    found = errors(said)
+    check("one group with a Biped's name is named once as the cause of the "
+          "weights it leaves short, with the joint it belongs on",
+          outcome == {"CANCELLED"} and len(found) == 1
+          and "named like the bones of a 3ds Max Biped" in found[0]
+          and "56 vertices" in found[0]
+          and "'Bip01 L Forearm' to 'l_elbow'" in fix_after(said,
+                                                            "3ds Max Biped"),
+          f"{len(found)} error(s); {fix_after(said, '3ds Max Biped')[:160]}")
+
+    joints = {bone.name for bone in rig.data.bones}
+    check("a Biped's upper spine and a side written against its part find "
+          "their joints",
+          validation._biped_joint("Bip01 Spine3", joints) == "back3"
+          and validation._biped_joint("Bip01 LUpperArm", joints) == "l_arm"
+          and validation._biped_joint("Bip01 Spine1", joints) == "back2",
+          f"{validation._biped_joint('Bip01 Spine3', joints)}, "
+          f"{validation._biped_joint('Bip01 LUpperArm', joints)}")
+
+    # ── the person's joints ────────────────────────────────────────────────
+    skin, rig = tommy()
+    select_only(rig)
+    bpy.ops.object.mode_set(mode="EDIT")
+    rig.data.edit_bones.remove(rig.data.edit_bones["l_foot"])
+    bpy.ops.object.mode_set(mode="OBJECT")
+    outcome, said = check_scene()
+    missing = [line for line in warnings(said)
+               if "skeleton without 'l_foot'" in line]
+    lost = [line for line in errors(said) if "'l_foot'" in line]
+    check("a deleted joint the game looks up is warned about, and its "
+          "leftover group is not to be renamed",
+          len(missing) == 1 and "shot" in missing[0]
+          and len(lost) == 1 and "no longer has" in lost[0]
+          and "Rename" not in fix_after(said, lost[0][-60:]),
+          f"{[line[:100] for line in missing]}, "
+          f"{[line[:100] for line in lost]}")
+
+    skin, rig = tommy()
+    rig.data.bones["back1"].name = "spine1"
+    outcome, said = check_scene()
+    check("a renamed joint the game looks up is warned about by its game name",
+          any("skeleton without 'back1'" in line for line in warnings(said)),
+          f"{outcome}, {[line[:100] for line in warnings(said)]}")
+
+    # ── morph groups ───────────────────────────────────────────────────────
+    skin, rig = tommy()
+    skin.ls3d_morph_groups.remove(2)
+    outcome, said = check_scene()
+    region = [line for line in warnings(said) if "'Morph Region 3'" in line]
+    speech = [line for line in warnings(said) if "2 morph group(s)" in line]
+    check("a morph region left by a removed group is said to change nothing, "
+          "and the face is said not to talk there",
+          outcome == {"FINISHED"} and len(region) == 1
+          and "follow the mesh" not in region[0]
+          and "Rename" not in fix_after(said, "'Morph Region 3'")
+          and len(speech) == 1,
+          f"{[line[:120] for line in region]}, "
+          f"{[line[:120] for line in speech]}")
+
+    skin, rig = tommy()
+    group1 = skin.ls3d_morph_groups[0]
+    short_name = group1.name
+    group1.targets.remove(4)
+    group1.targets.remove(3)
+    outcome, said = check_scene()
+    check("a talking face's group short of its four mouth shapes is named",
+          any(f"'{short_name}' holds its basis and 2 target(s)" in line
+              for line in warnings(said)),
+          f"{[line[:140] for line in warnings(said)]}")
+
+    skin, rig = tommy()
+    skin.data.shape_keys.key_blocks["G2_Target2"].name = "Smile"
+    outcome, said = check_scene()
+    named = [line for line in errors(said) if "'G2_Target2'" in line]
+    check("a morph target whose shape key was renamed is refused, naming it",
+          outcome == {"CANCELLED"} and len(named) == 1
+          and "third target" in named[0],
+          f"{outcome}, {[line[:140] for line in errors(said)]}")
+
+    skin, rig = tommy()
+    skin.shape_key_add(name="Smile", from_mix=False)
+    skin.shape_key_add(name="Blink", from_mix=False)
+    outcome, said = check_scene()
+    check("shape keys no morph group holds are named as left out",
+          outcome == {"FINISHED"}
+          and any("'Smile'" in line and "'Blink'" in line
+                  and "left out of the file" in line
+                  for line in warnings(said)),
+          f"{[line[:140] for line in warnings(said)]}")
+
+    fresh_scene()
+    face = morph_cube("face", ("Basis", "K0", "K1"), ("Basis", "K0",
+                                                       "NoSuchKey"))
+    outcome, said = check_scene()
+    check("a morph target naming a shape key the mesh does not have is "
+          "refused rather than written as the basis",
+          outcome == {"CANCELLED"}
+          and any("'NoSuchKey'" in line and "Morph group 'G'" in line
+                  for line in errors(said)),
+          f"{outcome}, {[line[:140] for line in errors(said)]}")
+
+    fresh_scene()
+    morph_cube("face", ("Basis", "K0", "K1"), ("Basis", "K0", "K1"))
+    cube("face_lod1", (1.0, 0.0, 0.0))
+    keyed_sphere("face_lod2", ("Basis", "K0", "K1"))
+    outcome, said = check_scene()
+    gap = [line for line in errors(said)
+           if "'face_lod1'" in line and "'face_lod2'" in line]
+    fresh_scene()
+    morph_cube("face", (), ("Basis", "K0", "K1"))
+    keyed_sphere("face_lod1", ("Basis", "K0", "K1"))
+    second, said_second = check_scene()
+    check("a morph level without the shape keys ahead of one with them is "
+          "refused",
+          outcome == {"CANCELLED"} and len(gap) == 1
+          and second == {"CANCELLED"}
+          and any("'face' has none of the shape keys" in line
+                  for line in errors(said_second)),
+          f"{outcome} {[line[:120] for line in gap]}; {second} "
+          f"{[line[:120] for line in errors(said_second)]}")
+
+    fresh_scene()
+    morph_cube("face", ("Basis",), ("Basis",) * 256)
+    outcome, said = check_scene()
+    fresh_scene()
+    many = morph_cube("face", ("Basis", "K0"), None)
+    for number in range(256):
+        group = many.ls3d_morph_groups.add()
+        group.name = f"G{number}"
+        for key in ("Basis", "K0"):
+            group.targets.add().shape_key_name = key
+    grouped, grouped_said = check_scene()
+    check("a morph with more targets or groups than a morph holds is refused",
+          outcome == {"CANCELLED"}
+          and any("256 targets" in line and "at most 255" in line
+                  for line in errors(said))
+          and grouped == {"CANCELLED"}
+          and any("256 morph groups" in line and "at most 255" in line
+                  for line in errors(grouped_said)),
+          f"{outcome}, {[line[:120] for line in errors(said)]}; {grouped}, "
+          f"{[line[:120] for line in errors(grouped_said)]}")
+
+    # ── Selected Objects Only, and a body outside the scene ────────────────
+    skin, rig = tommy()
+    select_only(skin)
+    outcome, said, path = export_to("body_alone.4ds", selection_only=True)
+    found = errors(said)
+    check("a body exported without its armature is refused, naming the "
+          "armature",
+          outcome == {"CANCELLED"} and not os.path.exists(path)
+          and any("'base_Armature' is not selected" in line for line in found)
+          and "Selected Objects Only" in fix_after(said, "is not selected"),
+          f"{outcome}, {[line[:120] for line in found]}")
+
+    skin, rig = tommy()
+    select_only(rig)
+    outcome, said, path = export_to("rig_alone.4ds", selection_only=True)
+    told = [line for line in warnings(said)
+            if "'base' is not selected" in line]
+    check("an armature exported without its body is warned about, naming "
+          "the body",
+          len(told) == 1 and "Give it the character mesh" not in said
+          and "Select 'base' as well" in fix_after(said, "is not selected"),
+          f"{outcome}, {[line[:140] for line in told]}, "
+          f"{[line[:100] for line in errors(said)]}")
+
+    skin, rig = tommy()
+    bpy.ops.object.empty_add(location=(5.0, 0.0, 0.0))
+    holder = bpy.context.object
+    holder.name = "Holder"
+    world = rig.matrix_world.copy()
+    rig.parent = holder
+    rig.matrix_parent_inverse = holder.matrix_world.inverted()
+    away = bpy.data.collections.new("Away")
+    away.objects.link(skin)
+    for collection in list(skin.users_collection):
+        if collection is not away:
+            collection.objects.unlink(skin)
+    bpy.context.view_layer.update()
+    outcome, said = check_scene()
+    told = [line for line in warnings(said)
+            if "'base'" in line and "'Away'" in line]
+    check("an armature whose body is in a collection outside the scene is "
+          "warned about, naming both",
+          len(told) == 1 and "from where they stand here" in told[0]
+          and "Link to Scene" in fix_after(said, "'Away'"),
+          f"{outcome}, {[line[:160] for line in told]}, "
+          f"{[line[:100] for line in errors(said)]}")
+    drop_collections()
+
+    # ── an armature standing where it cannot be placed ─────────────────────
+    fresh_scene()
+    heard(lambda: bpy.ops.ls3d.add_character_skeleton())
+    body = cube("base", (0.0, 0.0, 1.0), 0.5)
+    skeleton = bpy.data.objects["base_Armature"]
+    binding = body.modifiers.new("Armature", "ARMATURE")
+    binding.object = skeleton
+    outcome, said = check_scene()
+    check("a mesh bound by a modifier but left as Object is named, with the "
+          "visual type to set",
+          outcome == {"CANCELLED"}
+          and any("its visual type is Object" in line
+                  for line in errors(said))
+          and "Set the visual type of 'base' to Single Mesh" in fix_after(
+              said, "its visual type is Object"),
+          f"{outcome}, {[line[:120] for line in errors(said)]}")
+
+    # The game's own skeletons that stand beside a body or with none must
+    # stay clean while a made one standing off its place is refused.
+    lone_models = [name for name in ("BobAut01.4ds", "I04Delnik01+.4ds",
+                                     "Mise06c Tom01 pohar.4ds")
+                   if os.path.isfile(os.path.join(models_dir, name))]
+    blocked = {}
+    for name in lone_models:
+        fresh_scene()
+        heard(lambda: import_op(os.path.join(models_dir, name)))
+        lone_outcome, lone_said = check_scene()
+        if lone_outcome != {"FINISHED"}:
+            blocked[name] = [line[:100] for line in errors(lone_said)]
+    fresh_scene()
+    bpy.ops.object.armature_add(location=(0.5, 0.0, 1.0))
+    outcome, said = check_scene()
+    check("a skeleton with no mesh moved as an object is told to apply its "
+          "transforms, and the game's own lone skeletons stay clean",
+          outcome == {"CANCELLED"}
+          and "Apply > All Transforms" in fix_after(said, "as an object")
+          and lone_models and not blocked,
+          f"{outcome}, {fix_after(said, 'as an object')[:140]}; "
+          f"{len(lone_models)} game model(s) tried, refused: {blocked}")
+
+    fresh_scene()
+    bpy.ops.object.armature_add(location=(0.0, 0.0, 0.0))
+    lone = bpy.context.object
+    hung = cube("hung", (0.0, 0.0, 0.5))
+    hung.parent = lone
+    hung.parent_type = "BONE"
+    hung.parent_bone = lone.data.bones[0].name
+    outcome, said = check_scene()
+    check("a box-less joint of a skeleton with no mesh is not told to paint",
+          outcome == {"CANCELLED"}
+          and any("stores one for every joint" in line
+                  for line in errors(said))
+          and "Paint its weights" not in said,
+          f"{outcome}, {[line[:120] for line in errors(said)]}")
+
+    skin, rig = tommy()
+    rig.location = (5.0, 2.0, 0.0)
+    bpy.context.view_layer.update()
+    moved_outcome, moved_said = check_scene()
+    moved = [line for line in errors(moved_said) if "as an object" in line]
+    moved_fix = fix_after(moved_said, "as an object")
+    select_only(rig)
+    pressed, pressed_said = heard(lambda: bpy.ops.ls3d.default_mesh_origin())
+    after, after_said = check_scene()
+    frame_fix = fix_after(after_said, "The mesh frame of 'base'")
+    check("a character moved as an object is told how far, both ways back "
+          "say what they do, and the button and the frame check say it in "
+          "distances",
+          moved_outcome == {"CANCELLED"} and len(moved) == 1
+          and "moved 5.39 m" in moved[0]
+          and "Object > Clear" in moved_fix
+          and "nothing moves on screen" in moved_fix
+          and pressed == {"FINISHED"} and "5.39 m" in pressed_said
+          and "5.00 m along +X and 2.00 m along +Y" in frame_fix
+          and " m up" not in frame_fix,
+          f"{[line[:100] for line in moved]}; {pressed} "
+          f"{[line[:120] for line in pressed_said.splitlines() if '5.39' in line]}; "
+          f"{frame_fix[:140]}")
+
+    skin, rig = tommy()
+    world = skin.matrix_world.copy()
+    skin.parent = None
+    skin.matrix_world = world
+    rig.parent = skin
+    rig.matrix_parent_inverse = skin.matrix_world.inverted()
+    bpy.context.view_layer.update()
+    outcome, said = check_scene()
+    check("an armature parented to its own body is told so, with the way out",
+          outcome == {"CANCELLED"}
+          and any("is parented to 'base', the mesh it bends" in line
+                  for line in errors(said))
+          and "Alt+P > Clear and Keep Transformation" in fix_after(
+              said, "the mesh it bends"),
+          f"{outcome}, {[line[:120] for line in errors(said)]}")
+
+    # ── two skinned meshes, and none bound ─────────────────────────────────
+    skin, rig = tommy()
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.03, location=(0.0, 0.1, 1.7))
+    eyes = bpy.context.object
+    eyes.name = "oci"
+    is_visual(eyes, C.VISUAL_SINGLEMORPH)
+    eyes.parent = skin
+    outcome, said = check_scene()
+    found = errors(said)
+    check("a second skinned mesh is refused once, with how eyes or a hat are "
+          "built",
+          outcome == {"CANCELLED"} and len(found) == 1
+          and "Ctrl+P > Bone" in fix_after(said, "one skinned mesh")
+          and "not bound" not in said,
+          f"{outcome}, {[line[:120] for line in found]}")
+
+    fresh_scene()
+    shaped = cube("shaped")
+    is_visual(shaped, C.VISUAL_SINGLEMORPH)
+    shaped.shape_key_add(name="Basis", from_mix=False)
+    shaped.shape_key_add(name="Open", from_mix=False)
+    outcome, said = check_scene()
+    check("a skinned mesh with shape keys and no armature is offered Morph",
+          outcome == {"CANCELLED"}
+          and "Morph, which keeps its shape keys" in fix_after(said,
+                                                              "not bound"),
+          fix_after(said, "not bound")[:140])
+
+    # ── names ──────────────────────────────────────────────────────────────
+    fresh_scene()
+    door = cube("дверь")
+    door.ls3d_user_props = "тип=дверь"
+    wood = bpy.data.materials.new("wood")
+    picture = bpy.data.images.new("дерево.bmp", 4, 4)
+    picture.filepath = "//дерево.bmp"
+    wood.ls3d_diffuse_tex = picture
+    wood.ls3d_material_flags = _to_signed(
+        (wood.ls3d_material_flags & 0xFFFFFFFF) | C.MTL_DIFFUSE_ENABLE)
+    door.data.materials.append(wood)
+    outcome, said, path = export_to("cyrillic.4ds")
+    found = errors(said)
+    check("letters a model cannot store are refused in a frame's name, its "
+          "user props and a texture's name",
+          outcome == {"CANCELLED"} and not os.path.exists(path)
+          and any("Frame name 'дверь'" in line and "д" in line
+                  for line in found)
+          and any("User props" in line for line in found)
+          and any("texture name" in line and "?" in line for line in found),
+          f"{outcome}, {[line[:110] for line in found]}")
+
+    # Said the way the shadow says it: the character set is the reason, and
+    # the fix names the accented letters that are fine.
+    allowed = ("using Latin letters, digits and common punctuation; Central "
+               "European letters such as č or ř are fine.")
+    named = next((line for line in found if "Frame name 'дверь'" in line), "")
+    props = next((line for line in found if "User props" in line), "")
+    pictured = next((line for line in found if "texture name" in line), "")
+    check("letters a model cannot store are put down to the character set, "
+          "and the fix names the accented letters that are fine",
+          "names are stored in the Central European Windows character set, "
+          "so they would be written as question marks, and the game finds "
+          "frames by name." in named
+          and fix_after(said, "Frame name 'дверь'").endswith(
+              "Rename it " + allowed)
+          and "text is stored in the Central European Windows character "
+              "set" in props
+          and fix_after(said, "User props").endswith("Rewrite them " + allowed)
+          and "the game finds a texture by its file name" in pictured
+          and "then pick it again in the material; Central European letters "
+              "such as č or ř are fine." in fix_after(said, "texture name"),
+          f"{named[:160]}; {fix_after(said, 'Frame name')[-90:]}; "
+          f"{pictured[-80:]}")
+
+    skin, rig = tommy()
+    twin = cube("r_hand", (0.0, 0.0, 1.7), 0.05)
+    twin.parent = rig
+    twin.parent_type = "BONE"
+    twin.parent_bone = "neck"
+    outcome, said = check_scene()
+    check("an object named like a joint is warned about",
+          any("Two frames would be called 'r_hand'" in line
+              for line in warnings(said))
+          and "Rename the object" in fix_after(said, "called 'r_hand'"),
+          f"{outcome}, {[line[:120] for line in warnings(said)]}")
+
+    fresh_scene()
+    heard(lambda: bpy.ops.ls3d.add_character_skeleton())
+    heard(lambda: bpy.ops.ls3d.add_character_skeleton())
+    outcome, said = check_scene()
+    check("two skeletons with the same joint names are warned about",
+          any("have joints of the same names" in line
+              for line in warnings(said)),
+          f"{outcome}, {[line[:120] for line in warnings(said)]}")
+
+    fresh_scene()
+    cube("lamp")
+    cube("lamp.001", (1.0, 0.0, 0.0))
+    outcome, said = check_scene()
+    check("a name ending in Blender's copy number is warned about",
+          outcome == {"FINISHED"}
+          and any("'lamp.001' ends in '.001'" in line
+                  for line in warnings(said)),
+          f"{outcome}, {[line[:120] for line in warnings(said)]}")
+
+    skin, rig = tommy()
+    skin.name = "body"
+    elsewhere = bpy.data.collections.new("Elsewhere")
+    stand_in = bpy.data.objects.new("base", bpy.data.meshes.new("base"))
+    elsewhere.objects.link(stand_in)
+    outcome, said = check_scene()
+    check("'rename the mesh to base' names the object that holds the name",
+          "'Elsewhere'" in fix_after(said, "is not called 'base'")
+          and "rename that one first" in fix_after(said,
+                                                   "is not called 'base'"),
+          fix_after(said, "is not called 'base'")[:200])
+    drop_collections()
+
+    # ── pose, animation and counts ─────────────────────────────────────────
+    fresh_scene()
+    bpy.ops.object.armature_add(location=(0.0, 0.0, 0.0))
+    posed = bpy.context.object
+    posed.data.bones.active = posed.data.bones[0]
+    heard(lambda: bpy.ops.ls3d.add_influence_box())
+    posed.pose.bones[0].scale = (1.5, 1.5, 1.5)
+    bpy.context.view_layer.update()
+    outcome, said = check_scene()
+    check("a pose's scale, which the written pose leaves out, is warned about",
+          any("is posed with a scale on 'Bone'" in line
+              for line in warnings(said))
+          and "Joint Scale" in fix_after(said, "is posed with a scale"),
+          f"{outcome}, {[line[:120] for line in warnings(said)]}")
+
+    skin, rig = tommy()
+    skin.shape_key_clear()
+    skin.ls3d_morph_groups.clear()
+    skin.visual_type = str(C.VISUAL_SINGLEMESH)
+    scene = bpy.context.scene
+    turned = rig.pose.bones["r_arm"]
+    turned.rotation_mode = "XYZ"
+    turned.keyframe_insert("rotation_euler", frame=1)
+    turned.rotation_euler = (0.5, 0.0, 0.0)
+    turned.keyframe_insert("rotation_euler", frame=10)
+    scene.frame_set(5)
+    by_hand = rig.pose.bones["l_arm"]
+    by_hand.rotation_mode = "XYZ"
+    by_hand.rotation_euler = (0.0, 0.0, 0.4)
+    bpy.context.view_layer.update()
+    outcome, said = check_scene()
+    check("a posed armature carrying animation is warned about",
+          any("is posed and carries animation" in line
+              for line in warnings(said)),
+          f"{outcome}, {[line[:120] for line in warnings(said)]}")
+    if rig.animation_data:
+        rig.animation_data_clear()
+    scene.frame_set(1)
+
+    fresh_scene()
+    mover = cube("mover")
+    mover.keyframe_insert("location", frame=1)
+    mover.location = (1.0, 0.0, 0.0)
+    mover.keyframe_insert("location", frame=25)
+    scene.ls3d_animated_object_count = 0
+    scene.ls3d_animated_count_pinned = True
+    outcome, said = check_scene()
+    pinned = fix_after(said, "typed by hand")
+    check("a hand-typed animated count is not said to follow the scene",
+          "Follow The Scene" in pinned and "or leave it" not in said,
+          f"{outcome}, {pinned[:140]}")
+    scene.ls3d_animated_count_pinned = False
+    scene.ls3d_animated_object_count = 0
+    mover.animation_data_clear()
+
+    skin, rig = tommy()
+    kept_limits = {name: getattr(exporter_module, name, None)
+                   for name in ("MAX_FRAMES", "MAX_MATERIALS")}
+    try:
+        exporter_module.MAX_FRAMES = 3
+        exporter_module.MAX_MATERIALS = 1
+        outcome, said = check_scene()
+    finally:
+        for name, kept in kept_limits.items():
+            if kept is None:
+                delattr(exporter_module, name)
+            else:
+                setattr(exporter_module, name, kept)
+    check("more frames or materials than the file counts are refused",
+          outcome == {"CANCELLED"}
+          and any("frames, counting objects and joints" in line
+                  for line in errors(said))
+          and any("materials, and a model holds at most" in line
+                  for line in errors(said)),
+          f"{outcome}, {[line[:100] for line in errors(said)]}")
+
+    tooltip = bpy.ops.ls3d.fix_weights.get_rna_type().description
+    check("Fix Weights says in its tooltip how it puts the weights right",
+          "Normalize All" in tooltip and "two strongest" in tooltip,
+          tooltip[:80])
+
+    # ── a level of detail's binding, refused like its base's ───────────────
+    # Each level is written from its own vertex groups, so a level whose
+    # Armature modifier cannot be read went out with its paint dropped while
+    # its weight checks were skipped without a word.
+    alice_path = os.path.join(models_dir, "Alice1.4ds")
+    if not os.path.isfile(alice_path):
+        check("characters (Alice1.4ds is needed)", False, alice_path)
+    else:
+        def alice_level():
+            fresh_scene()
+            drop_collections()
+            heard(lambda: import_op(alice_path))
+            level = bpy.data.objects["base_lod1"]
+            return level, next(modifier for modifier in level.modifiers
+                               if modifier.type == "ARMATURE")
+
+        def crowded_on_neck(level, binding):
+            # The reviewer's case: a vertex on three joints, which the weight
+            # rules refuse, behind a field naming a joint's group.
+            level.vertex_groups["r_hand"].add([0], 0.5, "REPLACE")
+            level.vertex_groups["neck"].add([0], 0.3, "REPLACE")
+            binding.vertex_group = "neck"
+
+        alice_level()
+        clean, clean_said = check_scene()
+        broken = (
+            ("no modifier",
+             lambda level, binding: level.modifiers.remove(binding),
+             "'base_lod1' is a detail level of the skinned mesh 'base', but "
+             "has no Armature modifier",
+             "Add an Armature modifier to 'base_lod1'"),
+            ("no Object",
+             lambda level, binding: setattr(binding, "object", None),
+             "'base_lod1' is a detail level of the skinned mesh 'base', but "
+             "its Armature modifier has no Object set",
+             "Set the Object of the Armature modifier on 'base_lod1' to "
+             "'base_Armature'"),
+            ("a missing group",
+             lambda level, binding: level.vertex_groups.remove(
+                 level.vertex_groups["base"]),
+             "names 'base', and 'base_lod1' has no vertex group of that name",
+             "Set the field to the group"),
+            ("a joint's group", crowded_on_neck,
+             "The Armature modifier of 'base_lod1' holds the mesh's own share "
+             "in the vertex group 'neck'",
+             "Set the modifier's Vertex Group"),
+        )
+        slipped = {}
+        for label, change, message, fix in broken:
+            level, binding = alice_level()
+            change(level, binding)
+            bpy.context.view_layer.update()
+            outcome, said = check_scene()
+            found = errors(said)
+            if not (outcome == {"CANCELLED"} and len(found) == 1
+                    and message in found[0] and fix in fix_after(said, message)):
+                slipped[label] = (outcome, [line[:140] for line in found])
+            level, binding = alice_level()
+            change(level, binding)
+            bpy.context.view_layer.update()
+            outcome, said, path = export_to("alice_level.4ds")
+            if outcome != {"CANCELLED"} or os.path.exists(path):
+                slipped[label + ", export"] = outcome
+        check("a level of detail whose binding cannot be read is refused like "
+              "its base, naming the level, and the untouched model checks clean",
+              clean == {"FINISHED"} and not errors(clean_said) and not slipped,
+              f"untouched {clean} {[line[:100] for line in errors(clean_said)]}; "
+              f"slipped: {slipped}")
+
+    # ── a stray group's vertices, said in every branch ─────────────────────
+    def stray_fate(only, kept, boxes=True):
+        """The warning on a body whose vertices *only* hold weight in a group
+        that names no joint, *kept* of them with a share on the mesh frame."""
+        fresh_scene()
+        if boxes:
+            heard(lambda: bpy.ops.ls3d.add_character_skeleton())
+            skeleton = bpy.data.objects["base_Armature"]
+        else:
+            bpy.ops.object.armature_add(location=(0.0, 0.0, 0.0))
+            skeleton = bpy.context.object
+        joint = skeleton.data.bones[0].name
+        body = cube("base", (0.0, 0.0, 1.0), 0.3)
+        is_visual(body, C.VISUAL_SINGLEMESH)
+        body.parent = skeleton
+        body.matrix_parent_inverse = skeleton.matrix_world.inverted()
+        binding = body.modifiers.new("Armature", "ARMATURE")
+        binding.object = skeleton
+        share = body.vertex_groups.new(name="base")
+        binding.vertex_group = "base"
+        binding.invert_vertex_group = True
+        rest = [vertex.index for vertex in body.data.vertices
+                if vertex.index not in only]
+        body.vertex_groups.new(name=joint).add(rest, 1.0, "REPLACE")
+        body.vertex_groups.new(name="stray").add(list(only), 1.0, "REPLACE")
+        if kept:
+            share.add(list(kept), 0.5, "REPLACE")
+        bpy.context.view_layer.update()
+        said = []
+        validation.validate_vertex_groups(
+            body, skeleton, lambda message, fix=None: said.append(message))
+        return " ".join(said)
+
+    boxes = "weighted from the influence boxes of the joints with no paint"
+    fates = {
+        "one, to the boxes": (stray_fate([0], []),
+                              "the 1 vertex with weight only there is " + boxes),
+        "several, to the boxes": (stray_fate([0, 1], []),
+                                  "the 2 vertices with weight only there are "
+                                  + boxes),
+        "one kept, one to the boxes": (
+            stray_fate([0, 1], [0]),
+            "of the 2 vertices with weight only there, 1 stays with the mesh "
+            "frame, which keeps a share of it, and the other one is " + boxes),
+        "several kept, several to the boxes": (
+            stray_fate([0, 1, 2, 3], [0, 1]),
+            "of the 4 vertices with weight only there, 2 stay with the mesh "
+            "frame, which keeps a share of them, and the other 2 are "
+            + boxes),
+        "all kept": (stray_fate([0, 1], [0, 1]),
+                     "the 2 vertices with weight only there stay with the mesh "
+                     "frame and do not bend."),
+        "no boxes": (stray_fate([0], [], boxes=False),
+                     "the 1 vertex with weight only there stays with the mesh "
+                     "frame and does not bend."),
+    }
+    wrong = {label: said[-260:] for label, (said, wanted) in fates.items()
+             if wanted not in said or "elsewhere" in said
+             or (boxes in wanted and not said.rstrip().endswith("instead."))}
+    check("what becomes of a stray group's vertices reads as a sentence in "
+          "every branch",
+          not wrong, f"{wrong}")
+
+    # ── the animated count: each fix offered clears the warning ────────────
+    def count_scene(animated, typed, pinned):
+        fresh_scene()
+        scene = bpy.context.scene
+        movers = []
+        for number in range(animated):
+            mover = cube(f"mover{number}", (number * 1.0, 0.0, 0.0))
+            mover.keyframe_insert("location", frame=1)
+            mover.location.z += 1.0
+            mover.keyframe_insert("location", frame=25)
+            movers.append(mover)
+        scene.ls3d_animated_count_pinned = False
+        scene.ls3d_animated_object_count = typed
+        scene.ls3d_animated_count_pinned = pinned
+        bpy.context.view_layer.update()
+        return scene, movers
+
+    def count_said(said):
+        return [line for line in warnings(said) if "being exported" in line]
+
+    def counted_again(**options):
+        if options:
+            outcome, said, _path = export_to("count.4ds", **options)
+        else:
+            outcome, said = check_scene()
+        return count_said(said)
+
+    counts = {}
+    # Typed above what is animated: the pin would leave it there.
+    scene, movers = count_scene(1, 2, True)
+    outcome, said = check_scene()
+    told = count_said(said)
+    offered = fix_after(said, "typed by hand")
+    scene.ls3d_animated_object_count = 1
+    counts["typed above, pinned"] = (
+        len(told) == 1 and offered.endswith(
+            "To fix: Set Animated Objects to 1 in the 4DS Model tab.")
+        and not counted_again(), offered[-110:])
+    # Following the scene, but above what is animated: it never comes down.
+    scene, movers = count_scene(1, 2, False)
+    outcome, said = check_scene()
+    told = count_said(said)
+    offered = fix_after(said, "being exported")
+    scene.ls3d_animated_object_count = 1
+    counts["typed above, following"] = (
+        len(told) == 1 and "typed by hand" not in told[0]
+        and offered.endswith(
+            "To fix: Set Animated Objects to 1 in the 4DS Model tab.")
+        and not counted_again(), offered[-110:])
+    # Pinned below what the scene has keyed: the pin brings it up to it.
+    scene, movers = count_scene(1, 0, True)
+    outcome, said = check_scene()
+    offered = fix_after(said, "typed by hand")
+    pressed, _said = heard(lambda: bpy.ops.ls3d.follow_animated_count())
+    counts["pinned below"] = (
+        "press the pin beside it (Follow The Scene)" in offered
+        and pressed == {"FINISHED"} and not counted_again(), offered[-110:])
+    # Pinned below, exporting one of two animated objects: the pin would
+    # count both.
+    scene, movers = count_scene(2, 0, True)
+    select_only(movers[0])
+    options = {"selection_only": True, "write_animation": False}
+    outcome, said, _path = export_to("count.4ds", **options)
+    offered = fix_after(said, "typed by hand")
+    scene.ls3d_animated_object_count = 1
+    counts["pinned below, a selection"] = (
+        "Set Animated Objects to 1 in the 4DS Model tab." in offered
+        and "pin" not in offered and not counted_again(**options),
+        offered[-110:])
+    scene.ls3d_animated_count_pinned = False
+    scene.ls3d_animated_object_count = 0
+    check("an animated count out of step is offered only the fixes that "
+          "bring it in step, and each one clears the warning",
+          all(passed for passed, _offered in counts.values()),
+          f"{ {label: offered for label, (passed, offered) in counts.items() if not passed} }")
+
+    # ── an armature with no mesh and no boxes: one error, one button ───────
+    fresh_scene()
+    bpy.ops.object.armature_add(location=(0.0, 0.0, 0.0))
+    lone = bpy.context.object
+    select_only(lone)
+    bpy.ops.object.mode_set(mode="EDIT")
+    for number in range(3):
+        bone = lone.data.edit_bones.new(f"b{number}")
+        bone.head = (float(number), 0.0, 0.0)
+        bone.tail = (float(number), 0.0, 1.0)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    outcome, said = check_scene()
+    boxless = [line for line in errors(said) if "no influence box" in line]
+    offered = fix_after(said, "no influence box")
+
+    class _Drawn:
+        """A layout that keeps the operators a panel puts on it."""
+
+        def __init__(self, calls):
+            self._calls = calls
+
+        def operator(self, idname, **_options):
+            self._calls.append(idname)
+            return _Drawn(self._calls)
+
+        def __getattr__(self, _name):
+            return lambda *_args, **_options: _Drawn(self._calls)
+
+    panel = ls3d_module("4ds.ui").The4DSObjectPanel
+    drawn = []
+    stand_in = type("PanelStandIn", (), {
+        name: value for name, value in vars(panel).items()
+        if callable(value) and not isinstance(value, type)})()
+    stand_in.layout = _Drawn(drawn)
+    panel.draw(stand_in, type("Context", (), {"object": lone})())
+    select_only(lone)
+    pressed, _said = heard(lambda: bpy.ops.ls3d.add_influence_boxes())
+    after, after_said = check_scene()
+    check("joints with no influence box on a skeleton with no mesh are said "
+          "once, with the panel's button that gives every one its box, and "
+          "pressing it clears them",
+          outcome == {"CANCELLED"} and len(boxless) == 1
+          and "4 joints of 'Armature' have no influence box ('Bone', 'b0', "
+              "'b1' and 'b2')" in boxless[0]
+          and "Select 'Armature' in Object Mode and press Add Missing "
+              "Influence Boxes in the 4DS Object Properties panel" in offered
+          and bpy.ops.ls3d.add_influence_boxes.get_rna_type().name
+              == "Add Missing Influence Boxes"
+          and panel.bl_label == "4DS Object Properties"
+          and "ls3d.add_influence_boxes" in drawn
+          and pressed == {"FINISHED"}
+          and not [line for line in errors(after_said)
+                   if "influence box" in line],
+          f"{outcome}, {[line[:140] for line in boxless]}; {offered[-120:]}; "
+          f"drawn {drawn}; pressed {pressed}, after "
+          f"{[line[:100] for line in errors(after_said)]}")
+
+    # ── the panels named in the fixes are the ones there are ───────────────
+    fresh_scene()
+    bpy.ops.object.empty_add(type="SPHERE", location=(0.0, 0.0, 0.0))
+    bpy.context.object.name = "flare"
+    outcome, said = check_scene()
+    flare_fix = fix_after(said, "makes it a lens flare")
+    import ast as _ast
+    misnamed = []
+    for module_name in ("4ds.validation", "4ds.exporter"):
+        source_path = ls3d_module(module_name).__file__
+        with open(source_path, encoding="utf-8") as source:
+            tree = _ast.parse(source.read())
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.JoinedStr):
+                text = "{}".join(part.value for part in node.values
+                                 if isinstance(part, _ast.Constant))
+            elif (isinstance(node, _ast.Constant)
+                  and isinstance(node.value, str)):
+                text = node.value
+            else:
+                continue
+            for word in re.findall(r"([\w']+) panel\b", text):
+                # The 4DS Object Properties panel, the 4DS Material
+                # Properties panel, "the panel" in a docstring, or a panel
+                # of a wall.
+                if word not in ("Properties", "the", "material", "a"):
+                    misnamed.append(f"{module_name}: {word} panel")
+    check("the object panel is named as it is labeled, and a lens flare's "
+          "elements are said to be under Lens Flare in it",
+          not misnamed
+          and "under Lens Flare in the 4DS Object Properties panel" in flare_fix,
+          f"{sorted(set(misnamed))}; {flare_fix[-120:]}")
+
+    # ── American spelling in the weight messages ───────────────────────────
+    skin, rig = tommy()
+    skin.modifiers[0].invert_vertex_group = False
+    outcome, said = check_scene()
+    fixed, moved, fixed_said = press_fix_weights(skin)
+    tooltip = bpy.ops.ls3d.fix_weights.get_rna_type().description
+    check("the weight messages and Fix Weights' tooltip are in American "
+          "spelling",
+          "two totaling one" in tooltip and "totalling" not in tooltip
+          and any("That way around" in line for line in errors(said))
+          and "the other way around" in fixed_said
+          and "way round" not in said + fixed_said,
+          f"{[line[:120] for line in errors(said)]}; {fixed_said[:160]}")
+
+    fresh_scene()
+    drop_collections()
+
+
+def run_frames_checks(models_dir, out_dir):
+    """What a model's frames are, what is left out of them, and why it is said.
+
+    Each scene is built for one message or one change in what is written,
+    and the export's own words are listened to.
+    """
+    import contextlib
+    import io
+
+    os.makedirs(out_dir, exist_ok=True)
+    read_file = ls3d_module("4ds.codec").read_file
+    viewport = ls3d_module("4ds.viewport")
+
+    def heard(call):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            try:
+                call()
+            except RuntimeError as exc:
+                print(f"RUNTIME {exc}")
+        return buffer.getvalue()
+
+    def export(name):
+        path = os.path.join(out_dir, name)
+        if os.path.exists(path):
+            os.remove(path)
+        bpy.context.view_layer.update()
+        return path, heard(lambda: export_op(path))
+
+    def checked():
+        bpy.context.view_layer.update()
+        return heard(lambda: bpy.ops.ls3d.check_scene())
+
+    def link(obj, collection=None):
+        (collection or bpy.context.scene.collection).objects.link(obj)
+        return obj
+
+    def cube(name, size=2.0, location=(0.0, 0.0, 0.0), collection=None):
+        mesh = bpy.data.meshes.new(name)
+        made = bmesh.new()
+        bmesh.ops.create_cube(made, size=size)
+        made.to_mesh(mesh)
+        made.free()
+        obj = link(bpy.data.objects.new(name, mesh), collection)
+        obj.location = location
+        return obj
+
+    def plane(name, size=1.0):
+        mesh = bpy.data.meshes.new(name)
+        half = size / 2.0
+        mesh.from_pydata([(-half, 0, -half), (half, 0, -half),
+                          (half, 0, half), (-half, 0, half)], [],
+                         [(0, 1, 2, 3)])
+        return link(bpy.data.objects.new(name, mesh))
+
+    def empty(name, shape="CUBE"):
+        obj = link(bpy.data.objects.new(name, None))
+        obj.empty_display_type = shape
+        return obj
+
+    def frames_of(path):
+        doc = read_file(path)
+        return {frame.name: frame for frame in doc.frames}, doc
+
+    def frame_id(doc, name):
+        return next(index + 1 for index, frame in enumerate(doc.frames)
+                    if frame.name == name)
+
+    def fix_after(text, message_part):
+        """The To fix line printed under the message holding *message_part*."""
+        lines = text.splitlines()
+        for index, line in enumerate(lines):
+            if message_part in line:
+                for later in lines[index + 1:index + 3]:
+                    if "To fix:" in later:
+                        return later.split("To fix:", 1)[1].strip()
+        return ""
+
+    def drop_collection(name):
+        collection = bpy.data.collections.get(name)
+        if collection is not None:
+            bpy.data.collections.remove(collection)
+
+    def stamped_off(path):
+        """The file's bytes with its time stamp left out."""
+        with open(path, "rb") as handle:
+            data = bytearray(handle.read())
+        data[6:14] = bytes(8)
+        return bytes(data)
+
+    def material(name, color):
+        made = bpy.data.materials.new(name)
+        made.ls3d_diffuse_color = color
+        return made
+
+    # ── a mesh with nothing in it is never an instance source ────────────
+    fresh_scene()
+    hollow = bpy.data.meshes.new("group_node")
+    link(bpy.data.objects.new("lights_left", hollow))
+    right = link(bpy.data.objects.new("lights_right", hollow))
+    right.location = (2.0, 0.0, 0.0)
+    path, text = export("frames_empty_shared.4ds")
+    frames, _doc = frames_of(path) if os.path.exists(path) else ({}, None)
+    shared = [frames.get(name) for name in ("lights_left", "lights_right")]
+    check("frames: users of an empty mesh are each written with no mesh, "
+          "never one as an instance of the other",
+          all(frame is not None and frame.geometry is not None
+              and frame.geometry.instance_id == 0 and not frame.geometry.lods
+              for frame in shared)
+          and "'lights_left' and 'lights_right' share the mesh 'group_node', "
+              "which is empty" in text
+          and "Dummy from Add > 4DS > Dummy" in fix_after(text, "group_node"),
+          f"{[(f.geometry.instance_id, len(f.geometry.lods)) if f and f.geometry else None for f in shared]}")
+
+    fresh_scene()
+    link(bpy.data.objects.new("emptymesh", bpy.data.meshes.new("nothing")))
+    path, text = export("frames_empty_single.4ds")
+    check("frames: an empty mesh's warning carries a fix",
+          "'emptymesh' has no geometry" in text
+          and "only holds other objects" in fix_after(text, "'emptymesh' has"),
+          fix_after(text, "'emptymesh' has"))
+
+    # ── a sharer that looks different is written in full ─────────────────
+    fresh_scene()
+    plain_box = cube("plain_box")
+    smooth_box = link(bpy.data.objects.new("smooth_box", plain_box.data))
+    smooth_box.location = (4.0, 0.0, 0.0)
+    smooth_box.modifiers.new("Sub", "SUBSURF")
+    bpy.context.view_layer.update()
+    own_look = getattr(viewport, "own_look", lambda obj: "not there")
+    looks = (own_look(plain_box), own_look(smooth_box))
+    plan = ls3d_module("4ds.exporter").plan_instances()
+    path, text = export("frames_own_look.4ds")
+    frames, _doc = frames_of(path) if os.path.exists(path) else ({}, None)
+    smooth = frames.get("smooth_box")
+    check("frames: a sharer with its own modifiers is written in full, from "
+          "what it shows",
+          looks == (None, "its modifiers") and smooth_box not in plan
+          and smooth is not None and smooth.geometry.instance_id == 0
+          and smooth.geometry.lods
+          and len(smooth.geometry.lods[0].vertices) > 24,
+          f"looks {looks}, planned {[o.name for o in plan]}, "
+          f"{(smooth.geometry.instance_id, len(smooth.geometry.lods[0].vertices) if smooth.geometry.lods else 0) if smooth else None}")
+
+    # ── hung on the armature object, so on the body's frame ───────────
+    fresh_scene()
+    tommy = os.path.join(models_dir, "Tommy.4ds")
+    if os.path.exists(tommy):
+        import_op(tommy)
+        body = bpy.data.objects.get("base")
+        armature = next((obj for obj in bpy.data.objects
+                         if obj.type == "ARMATURE"), None)
+        hook = empty("hat_hook")
+        hook.parent = armature
+        hook.matrix_parent_inverse = armature.matrix_world.inverted()
+        hook.location = (0.1, 0.2, 1.8)
+        bpy.context.view_layer.update()
+        placed = hook.matrix_world.translation.copy()
+        path, text = export("frames_on_armature.4ds")
+        frames, doc = frames_of(path) if os.path.exists(path) else ({}, None)
+        hung = frames.get("hat_hook")
+        fresh_scene()
+        if os.path.exists(path):
+            import_op(path)
+        back = bpy.data.objects.get("hat_hook")
+        bpy.context.view_layer.update()
+        check("frames: an object hung on the armature object is written "
+              "hanging from the body mesh's frame, where it stands",
+              hung is not None and doc is not None
+              and hung.parent_id == frame_id(doc, "base")
+              and back is not None
+              and (back.matrix_world.translation - placed).length < 1e-4,
+              f"parent {hung.parent_id if hung else None}, base "
+              f"{frame_id(doc, 'base') if doc else None}, back at "
+              f"{tuple(round(v, 4) for v in back.matrix_world.translation) if back else None}, "
+              f"placed at {tuple(round(v, 4) for v in placed)}")
+
+        # a rigid piece hung straight on the body mesh.
+        fresh_scene()
+        import_op(tommy)
+        quiet_path, quiet = export("frames_tommy_plain.4ds")
+        body = bpy.data.objects.get("base")
+        # Disabled in viewports, the body still has only its Armature
+        # modifier, which the export never applies to a body at rest: it is
+        # written exactly as it is shown.
+        body.hide_viewport = True
+        off_path, off_text = export("frames_tommy_body_off.4ds")
+        body.hide_viewport = False
+        check("frames: a skinned body disabled in viewports is not refused for "
+              "its Armature modifier, and is written as before",
+              os.path.exists(off_path) and os.path.exists(quiet_path)
+              and stamped_off(off_path) == stamped_off(quiet_path)
+              and "disabled in viewports" not in off_text,
+              [line for line in off_text.splitlines()
+               if "ERROR" in line or "disabled" in line][:3])
+        piece = cube("eyes_extra", size=0.05)
+        piece.parent = body
+        piece.matrix_parent_inverse = body.matrix_world.inverted()
+        piece.location = (0.0, 0.05, 1.7)
+        armature = next((obj for obj in bpy.data.objects
+                         if obj.type == "ARMATURE"), None)
+        aim_at = next((obj for obj in bpy.data.objects
+                       if obj.type == "EMPTY"
+                       and obj.ls3d_frame_type == str(C.FRAME_TARGET)), None)
+        if armature is not None and aim_at is not None:
+            armature.pose.bones["l_hand"].constraints.new(
+                "TRACK_TO").target = aim_at
+        path, text = export("frames_on_body.4ds")
+        check("frames: a joint with a hand-made Track To at a target that "
+              "does not link it says so",
+              aim_at is not None
+              and f"Joint 'l_hand' has a Track To aimed at the target "
+                  f"'{aim_at.name}', but '{aim_at.name}' does not link it"
+              in text
+              and f"add '{armature.name}:l_hand'" in fix_after(
+                  text, "Joint 'l_hand' has a Track To"),
+              [line for line in text.splitlines() if "'l_hand'" in line])
+        hung_fix = fix_after(text, "'eyes_extra' hangs")
+        check("frames: a visual hung on the body mesh is said to follow no "
+              "joint, its own animation allowed for, and the fix keeps it in "
+              "place",
+              "'eyes_extra' hangs from the body mesh 'base', so in game it "
+              "follows no joint" in text
+              and "moves only with the body" not in text
+              and "the joint nearest" not in text
+              and "Ctrl+P > Bone" in hung_fix
+              and "tick Keep Transform" in hung_fix
+              and "Leave it as it is if its own animation moves it"
+              in hung_fix,
+              hung_fix)
+        new_words = ("hangs from the body mesh", "is turned inside",
+                     "hidden object", "were left out because",
+                     "is placed by a", "belong to no face",
+                     "are both switched on", "is drawn by Blender as a cube",
+                     "UV maps, and a model holds one", "Track To aimed",
+                     "switched off for renders", "Shadow Piece on")
+        check("frames: Tommy written back as imported says none of the new "
+              "things",
+              not any(words in quiet for words in new_words),
+              [words for words in new_words if words in quiet])
+
+        # The game's own shadow, cast partly for weapons the game hangs on
+        # the man: its pieces carry no material, and are not taken for
+        # objects of the model marked by mistake.
+        shadow = os.path.join(models_dir, "ShadowManHIGH.6ds")
+        fresh_scene()
+        import_op(tommy)
+        heard(lambda: getattr(bpy.ops.import_scene, "6ds")(
+            filepath=shadow, parent_to_frames=True))
+        path, text = export("frames_tommy_shadow.4ds")
+        check("frames: a character with its game shadow says nothing of "
+              "shadow pieces, and is written as before",
+              os.path.exists(shadow) and "Shadow Piece" not in text
+              and os.path.exists(path) and os.path.exists(quiet_path)
+              and stamped_off(path) == stamped_off(quiet_path),
+              [line for line in text.splitlines()
+               if "Shadow Piece" in line][:2])
+
+        # A second skinned mesh hung on the body: Ctrl+P > Bone moves a part
+        # that hangs from something unless Keep Transform is ticked.
+        fresh_scene()
+        import_op(tommy)
+        extra = cube("oci", size=0.05)
+        extra.ls3d_frame_type = str(C.FRAME_VISUAL)
+        extra.visual_type = str(C.VISUAL_SINGLEMESH)
+        extra.parent = bpy.data.objects.get("base")
+        text = checked()
+        check("frames: the one-skinned-mesh fix says to tick Keep Transform "
+              "for a part that hangs from something",
+              "A model holds one skinned mesh" in text
+              and "Ctrl+P > Bone, then tick Keep Transform"
+              in fix_after(text, "one skinned mesh"),
+              fix_after(text, "one skinned mesh"))
+    else:
+        check("frames: Tommy.4ds is there to test with", False, tommy)
+
+    # ── the game's hen: wings hung on the body, moved by their own keys ──
+    hen = os.path.join(models_dir, "hen.4ds")
+    fresh_scene()
+    if os.path.exists(hen):
+        import_op(hen)
+        text = checked()
+        said = "'Line01' hangs from the body mesh 'base'"
+        hen_fix = fix_after(text, said)
+        wing = bpy.data.objects.get("Line01")
+        rig = next((obj for obj in bpy.data.objects
+                    if obj.type == "ARMATURE"), None)
+        moved = None
+        if wing is not None and rig is not None and rig.data.bones:
+            # What the fix says: Ctrl+P > Bone with Keep Transform ticked.
+            bpy.context.view_layer.update()
+            before = wing.matrix_world.translation.copy()
+            bpy.ops.object.select_all(action="DESELECT")
+            wing.select_set(True)
+            rig.select_set(True)
+            bpy.context.view_layer.objects.active = rig
+            bpy.ops.object.mode_set(mode="POSE")
+            rig.data.bones.active = rig.data.bones[0]
+            bpy.ops.object.parent_set(type="BONE", keep_transform=True)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            bpy.context.view_layer.update()
+            path, _text = export("frames_hen_wing_on_joint.4ds")
+            fresh_scene()
+            if os.path.exists(path):
+                import_op(path)
+            back = bpy.data.objects.get("Line01")
+            bpy.context.view_layer.update()
+            if back is not None:
+                moved = (back.matrix_world.translation - before).length
+        check("frames: the hen's wing is said to follow no joint, with its "
+              "own animation allowed for, and following the fix keeps it "
+              "where it is",
+              f"{said}, so in game it follows no joint: it moves with the body "
+              f"as a whole, and by its own animation if it has one" in text
+              and "Leave it as it is if its own animation moves it" in hen_fix
+              and "tick Keep Transform" in hen_fix
+              and "Bone01" not in hen_fix
+              and moved is not None and moved < 1e-4,
+              f"moved {moved}; {hen_fix}")
+    else:
+        check("frames: hen.4ds is there to test with", False, hen)
+
+    # ── hung on a vertex, written where it is shown ─────────────────────
+    fresh_scene()
+    post = cube("post", location=(3.0, 1.0, 0.0))
+    post.rotation_euler = (0.0, 0.0, math.radians(30.0))
+    lamp = empty("lamp")
+    lamp.parent = post
+    lamp.parent_type = "VERTEX"
+    lamp.parent_vertices = (6, 0, 0)
+    lamp.location = (0.0, 0.0, 0.5)
+    bpy.context.view_layer.update()
+    shown = lamp.matrix_world.translation.copy()
+    path, text = export("frames_vertex_parent.4ds")
+    fresh_scene()
+    if os.path.exists(path):
+        import_op(path)
+    back = bpy.data.objects.get("lamp")
+    bpy.context.view_layer.update()
+    check("frames: an object hung on a vertex is written where it is shown",
+          back is not None
+          and (back.matrix_world.translation - shown).length < 1e-4,
+          f"shown {tuple(round(v, 4) for v in shown)}, back "
+          f"{tuple(round(v, 4) for v in back.matrix_world.translation) if back else None}")
+
+    # ── a constraint the model cannot hold ──────────────────────────────
+    fresh_scene()
+    leader = cube("leader", location=(5.0, 5.0, 0.0))
+    follower = empty("follower")
+    follower.constraints.new("COPY_LOCATION").target = leader
+    child = cube("box", location=(0.0, 0.0, 0.0))
+    child_of = child.constraints.new("CHILD_OF")
+    child_of.target = leader
+    child_of.set_inverse_pending = False
+    child_of.inverse_matrix = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0),
+                               (0, 0, 0, 1))
+    path, text = export("frames_constraint.4ds")
+    check("frames: a frame placed by a constraint says where it is written "
+          "instead",
+          "'follower' is placed by a Copy Location constraint" in text
+          and "7.07 m from where it is shown" in text
+          and "'box' is placed by a Child Of constraint" in text
+          and "parent the object" in fix_after(text, "'follower' is placed"),
+          [line for line in text.splitlines()
+           if "follower" in line or "'box'" in line])
+
+    # ── a skew the frame cannot hold ────────────────────────────────────
+    for uneven in (True, False):
+        fresh_scene()
+        pillar = cube("pillar")
+        pillar.scale = (1.0, 1.0, 3.0) if uneven else (2.0, 2.0, 2.0)
+        hook = empty("lamp_hook")
+        hook.empty_display_size = 0.3
+        hook.rotation_euler = (0.0, math.radians(45.0), 0.0)
+        bpy.context.view_layer.update()
+        world = hook.matrix_world.copy()
+        hook.parent = pillar
+        hook.matrix_parent_inverse = pillar.matrix_world.inverted()
+        hook.matrix_world = world
+        path, text = export(f"frames_skew_{uneven}.4ds")
+        said = "'lamp_hook' is turned inside 'pillar', which is scaled unevenly"
+        if uneven:
+            check("frames: a frame skewed by its parent's uneven scale is said "
+                  "to stand off where it is shown",
+                  said in text and " m off at its corners" in text
+                  and "Apply > Scale" in fix_after(text, said),
+                  [line for line in text.splitlines() if "lamp_hook" in line])
+        else:
+            check("frames: an evenly scaled parent skews nothing",
+                  "is turned inside" not in text)
+
+    # ── what a model has no place for ───────────────────────────
+    fresh_scene()
+    cube("keep")
+    curve = bpy.data.curves.new("wire", "CURVE")
+    curve.splines.new("POLY").points.add(1)
+    wire = link(bpy.data.objects.new("wire", curve))
+    shade = cube("lamp_shade", size=0.3)
+    shade.parent = wire
+    link(bpy.data.objects.new("Lamp", bpy.data.lights.new("Lamp", "POINT")))
+    drop_collection("Chair")
+    chair = bpy.data.collections.new("Chair")
+    cube("chair", collection=chair)
+    instance = empty("chair_copy", "PLAIN_AXES")
+    instance.instance_type = "COLLECTION"
+    instance.instance_collection = chair
+    path, text = export("frames_left_out.4ds")
+    # A Blender light with nothing on it is in every new scene, so it is said
+    # in the console only; the curve, which the user may well have meant to
+    # keep, is a warning.
+    check("frames: objects a model has no place for are named, with what "
+          "hung from them",
+          "1 object(s) were left out because a model has no place for them"
+          in text and "'wire' (a curve)" in text
+          and "Left out, as a model has no place for them: 'Lamp' "
+              "(a Blender light)" in text
+          and "WARNING: 1 object(s)" in text
+          and "'lamp_shade' hung from 'wire'" in text
+          and "Object > Convert > Mesh" in fix_after(text, "were left out"),
+          [line for line in text.splitlines() if "left out" in line])
+    check("frames: a collection instance is said to write only the empty",
+          "'chair_copy' shows the collection 'Chair'" in text
+          and "Make Instances Real" in fix_after(text, "'chair_copy' shows"),
+          [line for line in text.splitlines() if "chair_copy" in line])
+    instance.instance_collection = None
+    drop_collection("Chair")
+
+    # ── hidden, excluded and disabled objects ───────────────────────
+    fresh_scene()
+    cube("shown_box")
+    hidden = cube("hidden_box", location=(3.0, 0.0, 0.0))
+    hidden.hide_set(True)
+    off = cube("off_box", location=(6.0, 0.0, 0.0))
+    off.hide_set(True)
+    off.cull_flags = off.cull_flags & ~C.CF_ENABLED
+    path, text = export("frames_hidden.4ds")
+    said = "1 hidden object is written into the model: 'hidden_box'"
+    check("frames: hidden objects written into the model are named once, "
+          "in the singular for one",
+          said in text and "turn Enable off" in fix_after(text, said)
+          and "Delete it or take it out of the scene" in fix_after(text, said)
+          and os.path.exists(path),
+          [line for line in text.splitlines() if "hidden" in line])
+
+    # Switched off for renders only: shown, selected, and said as what it is.
+    fresh_scene()
+    shown_box = cube("shown_box")
+    render_box = cube("render_box", location=(3.0, 0.0, 0.0))
+    render_box.hide_render = True
+    for obj in (shown_box, render_box):
+        obj.select_set(True)
+    path = os.path.join(out_dir, "frames_render_off.4ds")
+    if os.path.exists(path):
+        os.remove(path)
+    bpy.context.view_layer.update()
+    text = heard(lambda: getattr(bpy.ops.export_scene, "4ds")(
+        filepath=path, selection_only=True))
+    said = ("1 object switched off for renders is written into the model: "
+            "'render_box'")
+    check("frames: an object switched off only for renders is said to be "
+          "that, and Selected Objects Only is not offered while in use",
+          said in text and "hidden object" not in text
+          and "turn Enable off" in fix_after(text, said)
+          and "Selected Objects Only" not in fix_after(text, said),
+          [line for line in text.splitlines() if "render" in line])
+
+    fresh_scene()
+    drop_collection("Excluded")
+    excluded = bpy.data.collections.new("Excluded")
+    bpy.context.scene.collection.children.link(excluded)
+    cube("in_excluded", collection=excluded)
+    cube("outside", location=(4.0, 0.0, 0.0))
+    bpy.context.view_layer.layer_collection.children["Excluded"].exclude = True
+    path, text = export("frames_excluded.4ds")
+    check("frames: an object in an excluded collection is refused",
+          "'in_excluded' is in the collection 'Excluded', which is excluded "
+          "from the view layer" in text
+          and "Tick the checkbox of 'Excluded'" in fix_after(text,
+                                                           "'in_excluded'")
+          and not os.path.exists(path),
+          [line for line in text.splitlines() if "xcluded" in line])
+    drop_collection("Excluded")
+
+    fresh_scene()
+    monitor = cube("monitor_off")
+    monitor.modifiers.new("Sub", "SUBSURF")
+    monitor.hide_viewport = True
+    path, text = export("frames_disabled.4ds")
+    check("frames: an object disabled in viewports with modifiers is refused",
+          "'monitor_off' is disabled in viewports" in text
+          and "apply the modifiers" in fix_after(text, "'monitor_off' is")
+          and not os.path.exists(path),
+          [line for line in text.splitlines() if "monitor_off" in line])
+
+    # With shape keys Blender applies no modifier, so that is not offered.
+    fresh_scene()
+    keyed_off = cube("keyed_off")
+    keyed_off.shape_key_add(name="Basis")
+    keyed_off.shape_key_add(name="Wide")
+    keyed_off.modifiers.new("Sub", "SUBSURF")
+    keyed_off.hide_viewport = True
+    path, text = export("frames_disabled_keyed.4ds")
+    check("frames: a disabled mesh with shape keys is not told to apply its "
+          "modifiers, which Blender refuses",
+          "'keyed_off' is disabled in viewports" in text
+          and "Show In Viewports" in fix_after(text, "'keyed_off' is")
+          and "apply the modifiers" not in fix_after(text, "'keyed_off' is")
+          and not os.path.exists(path),
+          fix_after(text, "'keyed_off' is"))
+
+    # A collection's viewport switch is in the Outliner, not its properties.
+    fresh_scene()
+    drop_collection("Props")
+    props = bpy.data.collections.new("Props")
+    bpy.context.scene.collection.children.link(props)
+    cube("crate_in_props", collection=props).modifiers.new("Bevel", "BEVEL")
+    props.hide_viewport = True
+    path, text = export("frames_disabled_collection.4ds")
+    said = "'crate_in_props' is in the collection 'Props', which is disabled"
+    check("frames: a mesh in a collection disabled in viewports is refused, "
+          "with the Outliner's way to enable it",
+          said in text
+          and "Visibility > Enable in Viewports" in fix_after(text, said)
+          and "Restriction Toggles" in fix_after(text, said)
+          and "Collection properties" not in fix_after(text, said)
+          and not os.path.exists(path),
+          fix_after(text, said))
+    drop_collection("Props")
+
+    # ── a shadow piece that is the model's only copy ───────────────────
+    # A model's object carries a material; a piece, as a shadow file gives
+    # it, carries none - and one named after a weapon's frame casts for the
+    # weapon, which is not in this model.
+    fresh_scene()
+    cube("body_box")
+    crate = cube("crate", location=(3.0, 0.0, 0.0))
+    crate.data.materials.append(material("crate_wood", (0.6, 0.4, 0.2)))
+    crate.ls3d_is_shadow = True
+    piece = cube("body_box.001", location=(0.0, 0.0, 0.0))
+    piece.ls3d_is_shadow = True
+    cube("bbat", location=(6.0, 0.0, 0.0)).ls3d_is_shadow = True
+    path, text = export("frames_shadow_only.4ds")
+    said = "'crate' has Shadow Piece on"
+    check("frames: an object of the model marked as a shadow piece is said "
+          "to leave the model; pieces with no material are not",
+          said in text
+          and "'body_box.001' has Shadow Piece" not in text
+          and "'bbat' has Shadow Piece" not in text
+          and "turn off Shadow Piece" in fix_after(text, said)
+          and "Shift+D" in fix_after(text, said)
+          and "such as a weapon" in fix_after(text, said),
+          [line for line in text.splitlines() if "Shadow Piece" in line])
+
+    # ── portals that are not portals ────────────────────────────────────
+    fresh_scene()
+    hall = cube("hall", size=8.0)
+    hall.ls3d_frame_type = str(C.FRAME_SECTOR)
+    visual_portal = plane("hall_portal1")
+    visual_portal.parent = hall
+    room = cube("room", size=8.0, location=(20.0, 0.0, 0.0))
+    room.ls3d_frame_type = str(C.FRAME_SECTOR)
+    door = plane("room_door")
+    door.ls3d_frame_type = str(C.FRAME_SECTOR)
+    door.parent = room
+    wall = cube("wall", location=(-20.0, 0.0, 0.0))
+    stray = plane("wall_portal1")
+    stray.ls3d_frame_type = str(C.FRAME_SECTOR)
+    stray.parent = wall
+    path, text = export("frames_portals.4ds")
+    check("frames: a Visual mesh named as a sector's portal is said to give "
+          "no portal",
+          "'hall_portal1' is named as a portal of 'hall', but its frame type "
+          "is Visual" in text
+          and "Sector" in fix_after(text, "'hall_portal1' is named"),
+          [line for line in text.splitlines() if "hall_portal1" in line])
+    check("frames: a one-face sector under a sector is said to look like a "
+          "portal, with the name it needs",
+          "'room_door' is set to Sector under the sector 'room'" in text
+          and "'room_portal1'" in fix_after(text, "'room_door' is set"),
+          [line for line in text.splitlines() if "room_door" in line])
+    check("frames: a portal-named sector under a non-sector is told where "
+          "it hangs",
+          "'wall_portal1' is named as a portal but hangs from 'wall', which "
+          "is not a sector" in text,
+          [line for line in text.splitlines() if "wall_portal1" in line])
+
+    # ── a dummy drawn bigger than its box ───────────────────────────────
+    for size in (2.0, 0.5):
+        fresh_scene()
+        seat = empty("seat")
+        seat.bbox_min = (-0.5, -0.5, -0.5)
+        seat.bbox_max = (0.5, 0.5, 0.5)
+        seat.empty_display_size = size
+        path, text = export(f"frames_dummy_{size}.4ds")
+        said = "Dummy 'seat' is drawn by Blender as a cube 4 m across"
+        if size == 2.0:
+            check("frames: a dummy whose empty is not its box says so",
+                  said in text and "1 m across" in text
+                  and "Size to 0.5" in fix_after(text, said),
+                  [line for line in text.splitlines() if "seat" in line])
+            check("frames: a fix names the 4DS Object Properties panel by "
+                  "its label",
+                  "under Dummy in the 4DS Object Properties panel"
+                  in fix_after(text, said),
+                  fix_after(text, said))
+        else:
+            check("frames: a dummy drawn as its box says nothing",
+                  "is drawn by Blender as a cube" not in text)
+
+    # ── why a target's link was dropped ─────────────────────────────────
+    fresh_scene()
+    cube("anchor")
+    look = empty("look_target", "PLAIN_AXES")
+    curve = bpy.data.curves.new("wire", "CURVE")
+    wire = link(bpy.data.objects.new("wire", curve))
+    gone = empty("old_head")
+    rig = link(bpy.data.objects.new("rig", bpy.data.armatures.new("rig")))
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    bone = rig.data.edit_bones.new("head")
+    bone.tail = (0.0, 0.0, 0.5)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for name, target in (("wire", wire), ("old_head", gone)):
+        entry = look.ls3d_target_objects.add()
+        entry.name = name
+        entry.target_object = target
+    entry = look.ls3d_target_objects.add()
+    entry.name = "head"
+    entry.target_armature = rig
+    entry.bone_name = "head"
+    bpy.data.objects.remove(gone, do_unlink=True)
+    rig.data.bones["head"].name = "Head"
+    path, text = export("frames_target_links.4ds")
+    said = {
+        "curve": "Target 'look_target' links to 'wire', which is a curve, and "
+                 "only meshes, empties and joints become frames",
+        "gone": "Target 'look_target' links to 'old_head', which is no longer "
+                "in the scene",
+        "renamed": "Target 'look_target' links to joint 'head' of 'rig', and "
+                   "'rig' has no joint of that name any more",
+    }
+    check("frames: each dropped target link says why, with a fix",
+          all(words in text and fix_after(text, words)
+              for words in said.values())
+          and "rig:<joint name>" in fix_after(text, said["renamed"]),
+          [line for line in text.splitlines() if "look_target" in line])
+
+    # ── counts held in one byte ─────────────────────────────────────────
+    fresh_scene()
+    point = empty("point")
+    many = empty("tgt", "PLAIN_AXES")
+    for _ in range(256):
+        entry = many.ls3d_target_objects.add()
+        entry.name = "point"
+        entry.target_object = point
+    path, text = export("frames_target_256.4ds")
+    check_text = checked()
+    said = ("Target 'tgt' links to 256 objects, and a target can link to at "
+            "most 255")
+    check("frames: a target with 256 links is refused by name, by Check "
+          "and by the export",
+          said in text and said in check_text
+          and fix_after(text, said) and "does not fit" not in text
+          and not os.path.exists(path),
+          [line for line in text.splitlines() if "ERROR" in line])
+
+    fresh_scene()
+    flare = empty("flare", "SPHERE")
+    flare.ls3d_frame_type = str(C.FRAME_VISUAL)
+    flare.visual_type = str(C.VISUAL_LENSFLARE)
+    glow_material = bpy.data.materials.new("FLARE.BMP")
+    for _ in range(256):
+        flare.ls3d_glows.add().material = glow_material
+    path, text = export("frames_flare_256.4ds")
+    said = ("Lens flare 'flare' has 256 elements, and a lens flare can hold "
+            "at most 255")
+    check("frames: a lens flare with 256 elements is refused by name",
+          said in text and fix_after(text, said)
+          and "does not fit" not in text and not os.path.exists(path),
+          [line for line in text.splitlines() if "ERROR" in line])
+
+    fresh_scene()
+    sector = cube("sec", size=600.0)
+    sector.ls3d_frame_type = str(C.FRAME_SECTOR)
+    for number in range(1, 257):
+        door = plane(f"sec_portal{number}", size=1.0)
+        door.ls3d_frame_type = str(C.FRAME_SECTOR)
+        door.parent = sector
+        door.location = ((number % 16) * 2.0 - 16.0, 300.0,
+                         (number // 16) * 2.0 - 16.0)
+    path, text = export("frames_portals_256.4ds")
+    said = "Sector 'sec' has 256 portals, and a sector holds at most 255"
+    check("frames: a sector with 256 portals is refused by name",
+          said in text and fix_after(text, said)
+          and "does not fit" not in text and not os.path.exists(path),
+          [line for line in text.splitlines() if "'sec'" in line][:3])
+
+    # ── messages that had no fix, or said bytes ─────────────────────────
+    fresh_scene()
+    car = cube("car")
+    level = link(bpy.data.objects.new("car_lod1", bpy.data.meshes.new("hollow")))
+    level.parent = car
+    flip = cube("flip", location=(4.0, 0.0, 0.0))
+    flip.scale = (-1.0, 1.0, 1.0)
+    talker = cube("talker", location=(8.0, 0.0, 0.0))
+    talker.ls3d_user_props = "a" * 300
+    path, text = export("frames_no_fix.4ds")
+    check("frames: an empty level of detail says how to put it right",
+          "Give 'car_lod1' faces, or delete it if 'car' should have one "
+          "level fewer" in fix_after(text, "'car_lod1' has no geometry"),
+          fix_after(text, "'car_lod1' has no geometry"))
+    check("frames: a negative scale's message carries its fix on its own line",
+          "Object > Apply > Scale on 'flip'" in fix_after(
+              text, "'flip' is sized by a negative number"),
+          fix_after(text, "'flip' is sized by a negative number"))
+    check("frames: text too long is counted in letters",
+          "User props on frame 'talker' are 300 letters long, and the format "
+          "holds 255" in text
+          and "255 letters or fewer" in fix_after(text, "300 letters"),
+          [line for line in text.splitlines() if "talker" in line])
+
+    # ── what splits a mesh past the vertex limit ────────────────────
+    fresh_scene()
+    side = 260
+    mesh = bpy.data.meshes.new("terrain")
+    mesh.from_pydata(
+        [(x * 0.1, y * 0.1, 0.0) for y in range(side) for x in range(side)],
+        [],
+        [(y * side + x, y * side + x + 1, (y + 1) * side + x + 1,
+          (y + 1) * side + x)
+         for y in range(side - 1) for x in range(side - 1)])
+    mesh.shade_smooth()
+    link(bpy.data.objects.new("terrain", mesh))
+    path, text = export("frames_vertex_own.4ds")
+    check("frames: a mesh past the vertex limit on its own says its own count",
+          "'terrain' needs 67,600 vertices in the file" in text
+          and "It has 67,600 of its own; corners that differ in normal or "
+          "UV add none" in text
+          and "Decimate" in fix_after(text, "'terrain' needs"),
+          [line for line in text.splitlines() if "terrain" in line])
+
+    fresh_scene()
+    mesh = bpy.data.meshes.new("ball")
+    made = bmesh.new()
+    bmesh.ops.create_uvsphere(made, u_segments=200, v_segments=100,
+                              radius=1.0)
+    made.to_mesh(mesh)
+    made.free()
+    for polygon in mesh.polygons:
+        polygon.use_smooth = False
+    link(bpy.data.objects.new("ball", mesh))
+    path, text = export("frames_vertex_flat.4ds")
+    check("frames: a mesh split past the limit by flat shading says so, and "
+          "how to put it right",
+          "It has 19,802 vertices of its own, and its flat-shaded faces add "
+          "the rest" in text
+          and "Shade 'ball' smooth" in fix_after(text, "'ball' needs"),
+          [line for line in text.splitlines() if "ball" in line])
+
+    # ── a pinned shape key does not reach the file ───────────────────────
+    fresh_scene()
+    pinned = cube("pinned")
+    pinned.shape_key_add(name="Basis")
+    big = pinned.shape_key_add(name="Big")
+    for point in big.data:
+        point.co = point.co * 2.0
+    big.value = 0.0
+    pinned.active_shape_key_index = 1
+    pinned.show_only_shape_key = True
+    path, text = export("frames_pinned_key.4ds")
+    frames, _doc = frames_of(path) if os.path.exists(path) else ({}, None)
+    written = frames.get("pinned")
+    reach = (max(abs(value) for vertex in written.geometry.lods[0].vertices
+                 for value in vertex.position)
+             if written and written.geometry and written.geometry.lods
+             else None)
+    check("frames: a mesh with a shape key pinned is written in its basis "
+          "shape, and the pin is put back",
+          reach is not None and abs(reach - 1.0) < 1e-5
+          and pinned.show_only_shape_key,
+          f"reach {reach}, pin {pinned.show_only_shape_key}")
+
+    # ── shape keys a non-morph cannot hold ──────────────────────────────
+    fresh_scene()
+    keyed = cube("keyed")
+    keyed.shape_key_add(name="Basis")
+    keyed.shape_key_add(name="Big").value = 1.0
+    path, text = export("frames_shape_keys.4ds")
+    check("frames: shape keys on an Object say which shape is written and "
+          "what the viewport shows",
+          "'keyed' has 1 shape key(s), but its visual type, Object, holds "
+          "none, so it is written in its 'Basis' shape. The viewport shows "
+          "'Big' at 1.00" in text
+          and "Apply All" in fix_after(text, "'keyed' has 1 shape key"),
+          [line for line in text.splitlines() if "keyed" in line])
+    check("frames: the shape-key fix sends morph groups to the 4DS Morph tab",
+          "set its visual type to Morph in the 4DS Object Properties panel "
+          "and add morph groups in the 4DS Morph tab"
+          in fix_after(text, "'keyed' has 1 shape key"),
+          fix_after(text, "'keyed' has 1 shape key"))
+
+    # ── UV maps ──────────────────────────────────────────────────────
+    fresh_scene()
+    mapped = cube("mapped")
+    mapped.data.uv_layers.new(name="UVMap")
+    second = mapped.data.uv_layers.new(name="Second")
+    mapped.data.uv_layers.active = second
+    mapped.data.uv_layers["UVMap"].active_render = True
+    bare = cube("bare", location=(4.0, 0.0, 0.0))
+    wood = bpy.data.materials.new("WOOD.BMP")
+    wood.ls3d_material_flags = _to_signed(
+        (wood.ls3d_material_flags & 0xFFFFFFFF) | C.MTL_DIFFUSE_ENABLE)
+    wood.ls3d_diffuse_tex = bpy.data.images.new("WOOD.BMP", 4, 4)
+    bare.data.materials.append(wood)
+    path, text = export("frames_uv.4ds")
+    check("frames: a mesh with several UV maps names the one written",
+          "'mapped' has 2 UV maps, and a model holds one: the active map, "
+          "'Second', is written and 'UVMap' is left out" in text
+          and "Blender draws the material with 'UVMap'" in text,
+          [line for line in text.splitlines() if "mapped" in line])
+    check("frames: a textured mesh with no UV map is said to show one color",
+          "'bare' has no UV map" in text
+          and "UV > Unwrap" in fix_after(text, "'bare' has no UV map"),
+          [line for line in text.splitlines() if "'bare'" in line])
+
+    # ── a hand-made aim at a target ─────────────────────────────────────
+    fresh_scene()
+    aim = empty("aim", "PLAIN_AXES")
+    turret = cube("turret", location=(3.0, 0.0, 0.0))
+    turret.constraints.new("TRACK_TO").target = aim
+    path, text = export("frames_hand_aim.4ds")
+    check("frames: a Track To made by hand toward a target says the game "
+          "does not turn it",
+          "'turret' has a Track To aimed at the target 'aim', but 'aim' does "
+          "not link it" in text
+          and "add 'turret'" in fix_after(text, "'turret' has a Track To"),
+          [line for line in text.splitlines() if "turret" in line])
+
+    # ── what a mesh has that the model leaves out ───────────────────────
+    fresh_scene()
+    loose = cube("loose")
+    made = bmesh.new()
+    made.from_mesh(loose.data)
+    one = made.verts.new((3.0, 0.0, 0.0))
+    two = made.verts.new((3.0, 1.0, 0.0))
+    made.verts.new((3.0, 2.0, 0.0))
+    made.edges.new((one, two))
+    made.to_mesh(loose.data)
+    made.free()
+    render_only = cube("render_only_mod", location=(5.0, 0.0, 0.0))
+    modifier = render_only.modifiers.new("Sub", "SUBSURF")
+    modifier.show_viewport = False
+    painted = cube("vcol", location=(10.0, 0.0, 0.0))
+    painted.data.color_attributes.new("Col", "FLOAT_COLOR", "POINT")
+    path, text = export("frames_left_in_mesh.4ds")
+    check("frames: loose vertices and edges are said to be left out",
+          "'loose' has 3 vertices and 1 edge that belong to no face" in text
+          and "Delete Loose" in fix_after(text, "'loose' has 3 vertices"),
+          [line for line in text.splitlines() if "'loose'" in line])
+    check("frames: a modifier on for renders only is said to be left out",
+          "'render_only_mod': the modifier 'Sub' is off in the viewport and "
+          "on for renders" in text,
+          [line for line in text.splitlines() if "render_only" in line])
+    check("frames: a color attribute is said to be left out",
+          "'vcol' has the color attribute(s) 'Col'" in text,
+          [line for line in text.splitlines() if "vcol" in line])
+
+    # ── two switched-on copies in the same place ────────────────────────
+    # Drawn with other materials they flicker; drawn alike - the game's
+    # missions have twins with materials of other names that hold the
+    # same - nothing can be seen.
+    for case in ("differ", "alike", "off"):
+        fresh_scene()
+        first = cube("door_open")
+        second = link(bpy.data.objects.new("door_closed",
+                                           first.data.copy()))
+        first.data.materials.append(material("door_paint", (0.8, 0.2, 0.2)))
+        second.data.materials.append(
+            material("door_paint_twin", (0.8, 0.2, 0.2)) if case == "alike"
+            else material("door_rust", (0.4, 0.3, 0.2)))
+        if case == "off":
+            second.cull_flags = second.cull_flags & ~C.CF_ENABLED
+        path, text = export(f"frames_doubled_{case}.4ds")
+        said = ("'door_open' and 'door_closed' are both switched on and have "
+                "the same faces in the same place, with different materials. "
+                "Unless a mission script switches one of them off, the game "
+                "draws both there")
+        if case == "differ":
+            check("frames: two switched-on copies drawn differently in one "
+                  "place are named, a mission script allowed for",
+                  said in text and "Enable off" in fix_after(text, said)
+                  and "if a mission script switches one of them off"
+                  in fix_after(text, said),
+                  [line for line in text.splitlines() if "door" in line])
+        elif case == "alike":
+            check("frames: two copies drawn alike in one place are not said "
+                  "to be doubled",
+                  "are both switched on" not in text and os.path.exists(path),
+                  [line for line in text.splitlines() if "door" in line])
+        else:
+            check("frames: a copy switched off is not said to be doubled",
+                  "are both switched on" not in text)
+
+    # Where a constraint shows one of them, it is not where it is written.
+    fresh_scene()
+    anchor = cube("anchor", location=(5.0, 5.0, 0.0))
+    anchor.data.materials.append(material("anchor_paint", (0.2, 0.2, 0.8)))
+    follower = link(bpy.data.objects.new("follower", anchor.data.copy()))
+    follower.data.materials[0] = material("follower_paint", (0.8, 0.8, 0.2))
+    follower.constraints.new("COPY_LOCATION").target = anchor
+    path, text = export("frames_doubled_constrained.4ds")
+    check("frames: a copy shown on another only by a constraint is not said "
+          "to be doubled",
+          "'follower' is placed by a Copy Location constraint" in text
+          and "are both switched on" not in text,
+          [line for line in text.splitlines() if "follower" in line])
+
+    # ── an imported model's levels of detail are not "hidden" ───────────
+    fresh_scene()
+    found = None
+    for name in sorted(os.listdir(models_dir)):
+        if not name.lower().endswith(".4ds"):
+            continue
+        full = os.path.join(models_dir, name)
+        if os.path.getsize(full) > 120000:
+            continue
+        try:
+            doc = read_file(full)
+        except Exception:                               # noqa: BLE001
+            continue
+        if any(frame.geometry is not None and len(frame.geometry.lods) > 1
+               for frame in doc.frames):
+            found = full
+            break
+    if found is not None:
+        import_op(found)
+        path, text = export("frames_lod_model.4ds")
+        check("frames: a model's levels of detail, hidden by the import, are "
+              "not called hidden",
+              "hidden object" not in text and os.path.exists(path),
+              os.path.basename(found))
+    fresh_scene()
+
+
+def run_aimed_joint_checks(models_dir, out_dir):
+    """A part hung on a joint its target link turns in Blender.
+
+    The link's Track To turns the joint in Blender, the joint is written as it
+    rests, and the game switches a character's targets off. Eyes hung on the
+    neck with Ctrl+P while it was turned - on a body weighted by influence
+    boxes, which Blender draws unbent - came out turned away from the head by
+    the whole turn, 20 cm on the file that showed it. A part is now written
+    where it sits against the body as Blender draws it: by its place on the
+    joint when the body bends with the joint, where it is shown when the body
+    is drawn resting there.
+    """
+    import contextlib
+    import io as _io
+
+    from mathutils import Matrix, Quaternion, Vector
+
+    print("\n=== aimed joints ===")
+    tommy_path = os.path.join(models_dir, "Tommy.4ds")
+    if not os.path.isfile(tommy_path):
+        check("aimed joints (Tommy.4ds is needed)", False, tommy_path)
+        return
+    os.makedirs(out_dir, exist_ok=True)
+    document = ls3d_module("4ds.codec.document")
+    beside = "is written where it is shown beside"
+
+    def heard(call):
+        buffer = _io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            outcome = call()
+        return outcome, buffer.getvalue()
+
+    def in_game(path, name):
+        """Where the game puts *name*'s vertices: the file's frames chained
+        position, turn and size, in Blender's axes - the importer not used.
+        The game turns a frame the opposite way to how a quaternion reads
+        here: on a mission scene's 1,088 turned objects that is 142 m off one
+        way and within 0.1 mm the other."""
+        frames = document.read_file(path).frames
+
+        def local(frame):
+            return (Matrix.Translation(Vector(frame.position))
+                    @ Quaternion(frame.rotation).conjugated().to_matrix().to_4x4()
+                    @ Matrix.Diagonal(Vector(tuple(frame.scale) + (1.0,))))
+
+        def world(index):
+            frame = frames[index]
+            if not frame.parent_id:
+                return local(frame)
+            return world(frame.parent_id - 1) @ local(frame)
+
+        index = [frame.name for frame in frames].index(name)
+        matrix = world(index)
+        points = [matrix @ Vector(vertex.position)
+                  for vertex in frames[index].geometry.lods[0].vertices]
+        return [Vector((p.x, p.z, p.y)) for p in points]
+
+    def apart(first, second):
+        """How far two point sets' bounding boxes stand apart - the file
+        splits a cube's corners, so its vertices do not pair up one to one."""
+        def box(points):
+            return (Vector([min(p[i] for p in points) for i in range(3)]),
+                    Vector([max(p[i] for p in points) for i in range(3)]))
+        (a0, a1), (b0, b1) = box(first), box(second)
+        return max((a0 - b0).length, (a1 - b1).length)
+
+    def hang_eye(painted, aimed_above=False):
+        """Tommy with his target raised so the neck turns about 20 degrees,
+        and an eye hung on the neck the way Ctrl+P > Bone hangs it.
+
+        *aimed_above* aims the joint above the neck instead and paints the
+        head to that joint alone, so the head is drawn turned through a
+        joint that is not the eye's own."""
+        fresh_scene()
+        heard(lambda: import_op(tommy_path))
+        armature = bpy.data.objects["base_Armature"]
+        body = bpy.data.objects["base"]
+        target = bpy.data.objects["targetN"]
+        target.location.z += 0.4
+        if not painted:
+            body.vertex_groups.clear()
+            for modifier in body.modifiers:
+                if modifier.type == "ARMATURE":
+                    modifier.vertex_group = ""
+        if aimed_above:
+            target.ls3d_target_objects[0].bone_name = "back3"
+            ls3d_module("4ds.ops_target").sync_track_to_constraints(target)
+            above = armature.data.bones["back3"].head_local.z
+            group = body.vertex_groups.new(name="back3")
+            group.add([v.index for v in body.data.vertices
+                       if (body.matrix_world @ v.co).z
+                       >= (armature.matrix_world.translation.z + above)],
+                      1.0, "REPLACE")
+        bpy.context.view_layer.update()
+        neck = armature.pose.bones["neck"]
+        turn = (neck.bone.matrix_local.inverted() @ neck.matrix).to_quaternion().angle
+        mesh = bpy.data.meshes.new("eye")
+        shape = bmesh.new()
+        bmesh.ops.create_cube(shape, size=0.03)
+        # Off its own origin, so a turn one way cannot pass for the other.
+        bmesh.ops.translate(shape, vec=(0.01, 0.02, 0.015), verts=shape.verts)
+        shape.to_mesh(mesh)
+        shape.free()
+        eye = bpy.data.objects.new("eye", mesh)
+        bpy.context.scene.collection.objects.link(eye)
+        eye.ls3d_frame_type = str(C.FRAME_VISUAL)
+        eye.visual_type = "0"
+        eye.location = armature.matrix_world @ (neck.bone.head_local
+                                                + Vector((0.03, 0.08, 0.1)))
+        tail = (armature.matrix_world @ neck.matrix
+                @ Matrix.Translation((0.0, neck.bone.length, 0.0)))
+        eye.parent = armature
+        eye.parent_type = "BONE"
+        eye.parent_bone = "neck"
+        eye.matrix_parent_inverse = tail.inverted()
+        bpy.context.view_layer.update()
+        shown = [eye.matrix_world @ v.co for v in mesh.vertices]
+        rest_tail = (armature.matrix_world @ neck.bone.matrix_local
+                     @ Matrix.Translation((0.0, neck.bone.length, 0.0)))
+        on_joint = [rest_tail @ eye.matrix_parent_inverse @ eye.matrix_basis
+                    @ v.co for v in mesh.vertices]
+        return math.degrees(turn), shown, on_joint
+
+    turn, shown, on_joint = hang_eye(painted=True)
+    path = os.path.join(out_dir, "aimed_painted.4ds")
+    outcome, said = heard(lambda: export_op(path))
+    written = in_game(path, "eye") if os.path.exists(path) else shown
+    check("aimed joints: on a body that bends with the neck, an eye hung on "
+          "the turned neck keeps its place on the joint",
+          "FINISHED" in outcome and turn > 15.0
+          and apart(written, on_joint) < 1e-4
+          and apart(written, shown) > 0.01 and beside not in said,
+          f"turn {turn:.2f} deg, {apart(written, on_joint):.6f} m from its "
+          f"place on the joint, {apart(written, shown):.4f} m from where shown")
+
+    turn, shown, on_joint = hang_eye(painted=False)
+    path = os.path.join(out_dir, "aimed_boxes.4ds")
+    outcome, said = heard(lambda: export_op(path))
+    written = in_game(path, "eye") if os.path.exists(path) else on_joint
+    check("aimed joints: on a body weighted by influence boxes, an eye hung "
+          "on the turned neck is written where it is shown beside the body",
+          "FINISHED" in outcome and turn > 15.0
+          and apart(written, shown) < 1e-4
+          and apart(written, on_joint) > 0.01 and said.count(beside) == 1,
+          f"turn {turn:.2f} deg, {apart(written, shown):.6f} m from where "
+          f"shown, said {said.count(beside)} time(s)")
+
+    turn, shown, on_joint = hang_eye(painted=False, aimed_above=True)
+    path_above = os.path.join(out_dir, "aimed_above.4ds")
+    outcome, said = heard(lambda: export_op(path_above))
+    written = (in_game(path_above, "eye") if os.path.exists(path_above)
+               else shown)
+    check("aimed joints: with the head painted to an aimed joint above the "
+          "neck, the eye turned with it keeps its place on its joint",
+          "FINISHED" in outcome and apart(written, on_joint) < 1e-4
+          and apart(written, shown) > 0.01 and beside not in said,
+          f"{outcome}, {apart(written, on_joint):.6f} m from its place on "
+          f"the joint, {apart(written, shown):.4f} m from where shown")
+
+    first = path
+    fresh_scene()
+    heard(lambda: import_op(first))
+    again = os.path.join(out_dir, "aimed_boxes_again.4ds")
+    outcome, said = heard(lambda: export_op(again))
+
+    def without_date(name):
+        data = bytearray(open(name, "rb").read())
+        data[6:14] = bytes(8)
+        return bytes(data)
+
+    check("aimed joints: that file read back and exported again comes out "
+          "the same",
+          "FINISHED" in outcome and os.path.exists(again)
+          and without_date(first) == without_date(again),
+          f"{outcome}")
+
+    turn, shown, on_joint = hang_eye(painted=False)
+    target = bpy.data.objects["targetN"]
+    target.ls3d_target_enabled = False
+    bpy.context.view_layer.update()
+    eye = bpy.data.objects["eye"]
+    shown_now = [eye.matrix_world @ v.co for v in eye.data.vertices]
+    path = os.path.join(out_dir, "aimed_off.4ds")
+    outcome, said = heard(lambda: export_op(path))
+    written = in_game(path, "eye") if os.path.exists(path) else shown
+    check("aimed joints: with the target's aim off nothing is turned, and "
+          "the eye goes where it is shown",
+          "FINISHED" in outcome and apart(written, shown_now) < 1e-4
+          and apart(shown_now, on_joint) < 1e-4 and beside not in said,
+          f"{apart(written, shown_now):.6f} m from where shown")
+
+    turn, shown, on_joint = hang_eye(painted=False)
+    for obj in bpy.context.view_layer.objects:
+        obj.select_set(obj.name in ("base_Armature", "eye"))
+    path = os.path.join(out_dir, "aimed_selected.4ds")
+    outcome, said = heard(lambda: getattr(bpy.ops.export_scene, "4ds")(
+        filepath=path, selection_only=True))
+    # Without the body the file has no frame for it to hang the joints from,
+    # so the eye is compared by its own values against the whole model's.
+    def eye_values(name):
+        frame = next(f for f in document.read_file(name).frames
+                     if f.name == "eye")
+        return (tuple(frame.position), tuple(frame.rotation),
+                tuple(frame.scale))
+
+    whole = os.path.join(out_dir, "aimed_boxes.4ds")
+    same = (os.path.exists(path) and os.path.exists(whole)
+            and eye_values(path) == eye_values(whole))
+    check("aimed joints: exported without the body selected, the eye is "
+          "written as it is with the body",
+          same, f"{outcome}, {eye_values(path) if os.path.exists(path) else ''}")
+
+    turn, shown, on_joint = hang_eye(painted=False)
+    outcome, said = heard(lambda: bpy.ops.ls3d.check_scene())
+    check("aimed joints: Check runs on such a scene",
+          "FINISHED" in outcome and "ERROR:" not in said, said[-300:])
+    fresh_scene()
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -13499,6 +18368,13 @@ def main():
         run_round_trip(models, out_dir)
     if args.suite in ("all", "regression"):
         run_regressions(models_dir, out_dir)
+        run_message_checks(models_dir, out_dir)
+        run_animation_checks(models_dir, out_dir)
+        run_shadows_readers_checks(models_dir, out_dir)
+        run_materials_lods_checks(models_dir, out_dir)
+        run_characters_checks(models_dir, out_dir)
+        run_frames_checks(models_dir, out_dir)
+        run_aimed_joint_checks(models_dir, out_dir)
 
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     for name in FAILED:

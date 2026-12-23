@@ -115,7 +115,7 @@ bl_info = {
     # a label put here would ride along in the add-on list. There is no
     # warning key either - Blender draws an alert icon beside the name for
     # one, and there is nothing to warn about.
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     # What it has been proven on. The suite has never run against anything
     # older, so nothing older is claimed.
     "blender": (5, 2, 0),
@@ -263,13 +263,16 @@ class Import4DS(bpy.types.Operator, ImportHelper):
         preferences = get_preferences()
         texture_dir = preferences.textures_path if preferences else None
         if texture_dir and not os.path.isdir(texture_dir):
-            result.warn(f"Texture folder '{texture_dir}' does not exist; "
-                        f"textures will not be loaded.",
-                        fix="Set the texture folder in the addon preferences.")
+            result.warn("The texture folder set in the add-on's preferences "
+                        "does not exist, so textures will not be loaded.",
+                        fix="Point Texture Folder in the add-on's preferences "
+                            "(Edit > Preferences > Add-ons > Mafia Toolkit) at "
+                            "the game's maps folder.")
             texture_dir = None
         elif not texture_dir:
             result.warn("No texture folder configured; textures will not be loaded.",
-                        fix="Set the texture folder in the addon preferences.")
+                        fix="Set the texture folder in the add-on's "
+                            "preferences.")
 
         with _ProgressBar(context, result):
             status = self._run(context, result, texture_dir, filename)
@@ -318,14 +321,26 @@ class Import4DS(bpy.types.Operator, ImportHelper):
         try:
             import_4ds(self.filepath, result, texture_dir,
                        own_collection=self.own_collection)
-        except (FormatError, OSError) as exc:
-            result.error(str(exc))
+        except FormatError as exc:
+            # The reader says what is wrong with the file and what to do.
+            result.error(str(exc), fix=exc.fix)
+            result.finish(f"Import FAILED: {filename}")
+            return {"CANCELLED"}
+        except OSError as exc:
+            # By the file's own name, not the whole path Python puts in it.
+            what = os.path.basename(exc.filename) if exc.filename else filename
+            result.error(f"Could not read '{what}': "
+                         f"{exc.strerror or exc}.",
+                         fix="Check that the file is there and that it can "
+                             "be opened.")
             result.finish(f"Import FAILED: {filename}")
             return {"CANCELLED"}
         except Exception as exc:                       # unexpected: keep the trace
             import traceback
             traceback.print_exc()
-            result.error(f"Unexpected error: {exc}")
+            result.error(f"Unexpected error: {exc}",
+                         fix="Please report this with the file: the import "
+                             "should have said what stopped it.")
             result.finish(f"Import FAILED: {filename}")
             return {"CANCELLED"}
 
@@ -357,6 +372,21 @@ def _sibling_animation(model_path):
         if os.path.isfile(candidate):
             return candidate
     return None
+
+
+def _report_export_error(exc, result):
+    """Put an export's refusal in the report the way it was raised.
+
+    Most refusals are reported one by one as they are found, and the error
+    that stops the build only counts them, so it goes to the console. One
+    raised on the spot, with nothing reported yet, is the whole of the error,
+    and goes in as one - with its fix - so the popup says what stopped the
+    export rather than showing nothing at all.
+    """
+    if getattr(exc, "reported", True):
+        result.info(str(exc))
+    else:
+        result.error(str(exc), fix=getattr(exc, "fix", None))
 
 
 def _warn_missing_animation(scene, model_path, result):
@@ -409,7 +439,8 @@ class Export4DS(bpy.types.Operator, ExportHelper):
         name="Write Its Animation",
         description=("Also write the .5ds holding the model's animation, "
                      "under the same name as the model. Available when "
-                     "something in the scene is animated. Off by default: "
+                     "something in the scene is animated - with Selected "
+                     "Objects Only, something selected. Off by default: "
                      "exporting a model is usually about the model, and this "
                      "would overwrite the animation sitting beside it"),
         default=False)
@@ -442,28 +473,39 @@ class Export4DS(bpy.types.Operator, ExportHelper):
         # The animation goes into a .5ds of its own, named after the model,
         # which is how the game finds the two together.
         animated = ops_anim.scene_has_animation(context.scene)
+        # With Selected Objects Only the animation is built from the selection,
+        # so that is what decides whether there is one to write. Shown grayed
+        # rather than locked, so a box left ticked can still be turned off.
+        # The same question execute asks, through _selection_is_still.
+        chosen = animated and (
+            not self.selection_only
+            or ops_anim.scene_has_animation(context.scene,
+                                            list(context.selected_objects)))
         box = layout.box()
         box.label(text="Animation", icon="ACTION")
         column = box.column()
         column.enabled = animated
+        column.active = chosen
         column.prop(self, "write_animation")
         fix = box.column()
-        fix.enabled = animated and self.write_animation
+        fix.enabled = chosen and self.write_animation
         fix.prop(self, "fix_long_turns")
         holders = ops_motion.motion_holders(
             context.scene,
             list(context.selected_objects) if self.selection_only else None)
         travel = box.column()
-        travel.enabled = animated and self.write_animation and bool(holders)
+        travel.enabled = chosen and self.write_animation and bool(holders)
         travel.prop(self, "write_motion")
         note = box.column()
         note.scale_y = 0.8
-        if animated:
+        if chosen:
             stem = os.path.splitext(os.path.basename(self.filepath))[0]
             wrote = f"Written as '{stem or 'model'}.5ds'"
             if holders and self.write_animation and self.write_motion:
                 wrote += f" and '{stem or 'model'}.tck'"
             note.label(text=wrote + ".", icon="BLANK1")
+        elif animated:
+            note.label(text="Nothing selected is animated.", icon="BLANK1")
         else:
             note.label(text="Nothing in the scene is animated.",
                        icon="BLANK1")
@@ -480,17 +522,34 @@ class Export4DS(bpy.types.Operator, ExportHelper):
         filename = os.path.basename(self.filepath)
         result = report_module.Report().begin(f"Exporting {filename}", "4DS")
 
-        # Asked for an animation beside the model, and the scene cannot give
-        # one that plays right: said before anything is written, so a refusal
-        # leaves the model alone rather than beside an animation that is not
+        # Asked for the animation beside the model: it is built and checked in
+        # full - the frame rate, the model hanging under its movement track,
+        # every key and cue, and the travel itself - before a byte of the
+        # model is written. A refusal then leaves nothing behind, rather than
+        # a model that says it is animated beside an animation that is not
         # there.
+        prepared = None
+        still = False
         if (self.write_animation
-                and ops_anim.scene_has_animation(context.scene)
-                and module("5ds.io").refuse_wrong_frame_rate(
-                    context.scene, result)):
-            result.finish(f"Export FAILED: {filename} (nothing was written)")
-            result.show()
-            return {"CANCELLED"}
+                and ops_anim.scene_has_animation(context.scene)):
+            still = self._selection_is_still(context)
+            if still:
+                # Nothing selected is animated, so there is no .5ds to write.
+                # The model goes out alone - unless it says it is animated,
+                # and the game would go looking for the .5ds this export did
+                # not write.
+                if self._refuse_still_selection(context, result):
+                    result.finish(f"Export FAILED: {filename} (nothing was "
+                                  f"written)")
+                    result.show()
+                    return {"CANCELLED"}
+            else:
+                prepared = self._prepare_animation(context, result)
+                if prepared is None:
+                    result.finish(f"Export FAILED: {filename} (nothing was "
+                                  f"written)")
+                    result.show()
+                    return {"CANCELLED"}
 
         preferences = get_preferences()
         if self.selection_only:
@@ -503,42 +562,129 @@ class Export4DS(bpy.types.Operator, ExportHelper):
 
         with _ProgressBar(context, result):
             status = self._run(objects, result, preferences, filename)
-        if status == {"FINISHED"}:
-            self._write_animation(context, result)
+            if status == {"FINISHED"}:
+                if still:
+                    with result.as_format("5DS"):
+                        result.warn(
+                            "Nothing among the selected objects is animated, "
+                            "so no .5ds was written beside the model.",
+                            fix="Select the animated objects as well, or turn "
+                                "off Write Its Animation.")
+                # Titled once the animation has had its turn, so a model
+                # written beside an animation that was not cannot read as a
+                # success. Still inside the bar: the title brings it to the end.
+                if prepared is not None and not self._write_animation(
+                        context, result, prepared):
+                    result.finish(f"Export FAILED: {filename} was written, "
+                                  f"its animation was not")
+                    status = {"CANCELLED"}
+                else:
+                    outcome = "with warnings" if result.warning_count else "OK"
+                    result.finish(f"Export {outcome}: {filename}")
         result.show()
         return status
 
-    def _write_animation(self, context, result):
-        """Write the model's animation beside it, under the model's name."""
-        if not self.write_animation:
-            return
-        if not ops_anim.scene_has_animation(context.scene):
-            return
-        beside = os.path.splitext(self.filepath)[0] + ".5ds"
-        # The same objects the model was written from: with Selected Objects
-        # Only, an animation of the whole scene beside a model of part of it
-        # would drive frames the model does not have.
+    def _selection_is_still(self, context):
+        """Whether Selected Objects Only leaves no animation to write.
+
+        The animation beside the model is built from the objects the model is
+        written from, so with Selected Objects Only it is the selection that
+        has to hold something animated - asked the same cheap way the dialog
+        asks it of the scene.
+        """
+        return (self.selection_only
+                and not ops_anim.scene_has_animation(
+                    context.scene, list(context.selected_objects)))
+
+    def _refuse_still_selection(self, context, result):
+        """Refuse a still selection whose model says it is animated.
+
+        True when refused. Nothing selected is animated, so no .5ds is written
+        - and a model that says it has animated objects makes the game open
+        one of its name while loading it, a load that counts as failed when
+        there is none. Said before anything is written; a model that says it
+        has none goes out alone, with a warning.
+        """
+        declared = context.scene.ls3d_animated_object_count
+        if declared <= 0:
+            return False
+        stem = os.path.splitext(os.path.basename(self.filepath))[0]
+        with result.as_format("5DS"):
+            result.error(
+                f"Nothing among the selected objects is animated, so no "
+                f"'{stem}.5ds' would be written beside the model - yet the "
+                f"model says it has {declared} animated object(s), so the game "
+                f"opens '{stem}.5ds' while loading it, and without one the "
+                f"load counts as failed.",
+                fix="Select the animated objects as well. If what is selected "
+                    "is meant to stand still, turn off Write Its Animation "
+                    "and set Animated Objects to 0 under Model.")
+        return True
+
+    def _prepare_animation(self, context, result):
+        """The animation and travel to write beside the model, or ``None``.
+
+        ``(animation, travel)``, *travel* being ``None`` when there is none to
+        write. Built from the same objects the model is written from: with
+        Selected Objects Only, an animation of the whole scene beside a model
+        of part of it would drive frames the model does not have.
+        """
         chosen = list(context.selected_objects) if self.selection_only else None
         with result.as_format("5DS"):
-            written = ops_anim.write_animation_beside(
-                context, beside, result, fix_long_turns=self.fix_long_turns,
+            animation = ops_anim.build_animation(
+                context, result, fix_long_turns=self.fix_long_turns,
                 objects=chosen)
-            if written:
-                result.info(f"Wrote the animation to "
-                            f"'{os.path.basename(beside)}'")
+        if animation is None:
+            return None
         # The travel is a file of its own beside the animation, so it goes
         # with it: a model written with its animation and without its travel
         # would come back standing still.
-        if written and self.write_motion:
-            ops_anim.write_motion_beside(context, beside, result,
-                                         objects=chosen,
-                                         selection_only=self.selection_only)
+        travel = None
+        if self.write_motion:
+            travel, refused = ops_anim.build_motion_beside(
+                context, result, objects=chosen,
+                selection_only=self.selection_only)
+            if refused:
+                return None
+        return animation, travel
+
+    def _write_animation(self, context, result, prepared):
+        """Write what :meth:`_prepare_animation` built beside the model.
+
+        True when the animation was written. Everything in it was checked
+        before the model was written, so what can still go wrong here is the
+        disk - and then the model is out there saying it is animated, which
+        is said for what it does in game.
+        """
+        animation, travel = prepared
+        beside = os.path.splitext(self.filepath)[0] + ".5ds"
+        with result.as_format("5DS"):
+            written = ops_anim.write_built_animation(animation, beside, result)
+            if written:
+                result.info(f"Wrote the animation to "
+                            f"'{os.path.basename(beside)}'")
+        if not written:
+            declared = context.scene.ls3d_animated_object_count
+            if declared > 0:
+                result.error(
+                    f"'{os.path.basename(self.filepath)}' says it has "
+                    f"{declared} animated object(s), but "
+                    f"'{os.path.basename(beside)}' was not written. The game "
+                    f"opens the animation while loading the model, and "
+                    f"without it the load counts as failed, so the mission's "
+                    f"settings for this model's objects are ignored.",
+                    fix="Fix the animation error above, then export again "
+                        "with Write Its Animation on.")
+            return False
+        if travel is not None:
+            ops_anim.write_track_beside(travel, beside, result)
+        return True
 
     def _run(self, objects, result, preferences, filename):
         try:
             export_4ds(self.filepath, objects, result)
         except ExportError as exc:
-            result.info(str(exc))
+            _report_export_error(exc, result)
             result.finish(f"Export FAILED: {filename} (nothing was written)")
             return {"CANCELLED"}
         except (FormatError, OSError) as exc:
@@ -559,8 +705,8 @@ class Export4DS(bpy.types.Operator, ExportHelper):
         if not (self.write_animation and ops_anim.scene_has_animation(scene)):
             _warn_missing_animation(scene, self.filepath, result)
 
-        status = "with warnings" if result.warning_count else "OK"
-        result.finish(f"Export {status}: {filename}")
+        # The summary line is the caller's, written once the animation beside
+        # the model has been written or has failed to be.
         return {"FINISHED"}
 
 
@@ -583,7 +729,7 @@ class LS3D_OT_CheckScene(bpy.types.Operator):
                 # scene, where it can be seen and undone.
                 document = check_4ds(objects, result)
         except ExportError as exc:
-            result.info(str(exc))
+            _report_export_error(exc, result)
             result.finish("Check FAILED - this scene would not export")
             result.show()
             return {"CANCELLED"}

@@ -36,7 +36,34 @@ DEFAULT_KEY_PERIOD = 20
 
 
 class TrackError(Exception):
-    """The bytes are not a motion track this addon can read."""
+    """The bytes are not a motion track this addon can read.
+
+    *fix* says what to do about it, worked out where the cause is known.
+    """
+
+    def __init__(self, message, fix=None):
+        super().__init__(message)
+        self.fix = fix
+
+
+#: What to do about a track that is cut short or otherwise damaged.
+DAMAGED_FIX = ("Use an undamaged copy (the game's own tracks are in its anims "
+               "folder), or export it again from its .blend.")
+
+#: How the add-on's other files start, so a file picked by mistake is named for
+#: what it is, with the File > Import entry that opens it: ``(first bytes,
+#: what it is, menu entry)``.
+_OTHER_FORMATS = (
+    (b"5DS\x00", "a 5DS animation", "5DS Mafia Animation (.5ds)"),
+    (b"4DS\x00", "a 4DS model", "4DS Mafia Model (.4ds)"),
+    (b"6DS\x00", "a 6DS shadow", "6DS Mafia Shadow (.6ds)"),
+)
+
+
+def _damaged(name):
+    return TrackError(
+        f"'{name}' is too short to be a movement track: the file is cut "
+        f"short or damaged.", fix=DAMAGED_FIX)
 
 
 @dataclass
@@ -74,15 +101,45 @@ class MotionTrack:
 
 
 def read_track(raw, name="<track>"):
-    """Parse *raw* into a :class:`MotionTrack`."""
+    """Parse *raw* into a :class:`MotionTrack`.
+
+    *name* is the file's own name, which every message names it by.
+    """
+    if not raw:
+        raise TrackError(f"'{name}' is empty, so there is no movement track "
+                         f"in it.", fix=DAMAGED_FIX)
+    for magic, what, menu in _OTHER_FORMATS:
+        if bytes(raw[:4]) == magic:
+            raise TrackError(
+                f"'{name}' is not a movement track: it starts the way {what} "
+                f"does.",
+                fix=f"Import it with File > Import > {menu}, or pick the "
+                    f"right .tck file.")
     if len(raw) < 40:
-        raise TrackError(f"{name}: too short to be a motion track")
+        raise _damaged(name)
     version = struct.unpack_from("<i", raw, 0)[0]
     if version != TRACK_VERSION:
+        # A track starts with nothing but its version, so a number nowhere
+        # near one is a file of some other kind rather than another version.
+        if not 0 < version < 100:
+            raise TrackError(
+                f"'{name}' is not a movement track: it does not start the way "
+                f"one does.",
+                fix=f"Pick the right .tck file. If this is one, it is "
+                    f"damaged: {DAMAGED_FIX[0].lower()}{DAMAGED_FIX[1:]}")
         raise TrackError(
-            f"{name}: motion track version {version} is not supported (the "
-            f"game reads version {TRACK_VERSION} and refuses the rest)")
+            f"'{name}' is a version {version} movement track, and the game "
+            f"reads version {TRACK_VERSION} only and refuses the rest.",
+            fix=f"Use a version {TRACK_VERSION} track - the ones in the "
+                f"game's anims folder.")
+    try:
+        return _read_samples(raw, name, version)
+    except struct.error:
+        raise _damaged(name) from None
 
+
+def _read_samples(raw, name, version):
+    """The samples of a track whose header has been checked."""
     offset = 4
     base_position = struct.unpack_from("<3f", raw, offset)
     offset += 12
@@ -99,7 +156,7 @@ def read_track(raw, name="<track>"):
         count = struct.unpack_from("<i", raw, offset)[0]
         offset += 4
         if count < 0 or offset + 12 * count > len(raw):
-            raise TrackError(f"{name}: a key count of {count} runs off the end")
+            raise _damaged(name)
         for index in range(count):
             into.append(struct.unpack_from("<3f", raw, offset + 12 * index))
         offset += 12 * count
@@ -108,8 +165,9 @@ def read_track(raw, name="<track>"):
 
 
 def read_track_file(path):
+    import os
     with open(path, "rb") as handle:
-        return read_track(handle.read(), name=str(path))
+        return read_track(handle.read(), name=os.path.basename(str(path)))
 
 
 def write_track(track):
@@ -169,14 +227,11 @@ def validate_track(track, fail, warn):
              f"its length and period call for {expected}. The game reads it by "
              f"time, so the tail would never be reached.",
              fix="Match the duration to the samples, or the period to both.")
+    # Facings that are not unit length were said above, once; a second word
+    # per sample would only repeat it without a fix.
     if track.directions and len(track.directions) != len(track.positions):
-        fail(f"A track carries the same number of facing samples as positions; "
-             f"this one has {len(track.directions)} against "
-             f"{len(track.positions)}.")
-    for index, direction in enumerate(track.directions):
-        length = sum(component * component for component in direction) ** 0.5
-        if abs(length - 1.0) > 1e-3:
-            warn(f"Facing sample {index} is {length:.4f} long where the game's "
-                 f"own are all exactly 1. The actor would still face that way, "
-                 f"but nothing in the game writes one like it.")
-            break
+        fail(f"A movement track carries one facing for every position, and "
+             f"this one has {len(track.directions):,} facings against "
+             f"{len(track.positions):,} positions.",
+             fix="Export the movement track again from its empty, which "
+                 "samples both together.")

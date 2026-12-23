@@ -461,13 +461,14 @@ def object_scale(rest, scale):
 
 
 def without_duplicate_frames(keys):
-    """Collapse keys sharing a frame, keeping the last, as the game does.
+    """Collapse keys sharing a frame, keeping the last.
 
     81 of the game's animations put two keys on one frame - 26117 times in all,
-    almost always with different values. An fcurve cannot hold both, and the
-    game cannot use both either: its search walks forward to the first key
-    *past* the frame it wants, so the earlier of a pair is stepped over and
-    never read. Keeping the last one is therefore what the game plays.
+    almost always with different values. An fcurve cannot hold both. The game
+    uses both: up to that frame it moves toward the first of the pair, and on
+    the frame it jumps to the second, which it plays from there on. Keeping
+    the last one keeps everything from that frame on; only the frame before
+    it moves toward the later value instead of the earlier.
     """
     kept = {}
     for frame, value in keys:
@@ -702,6 +703,57 @@ def sampled(holder, data_path, components, default):
     return result
 
 
+#: How far a key may sit from a whole frame and still count as on it. A key
+#: typed, snapped or imported sits on the frame exactly; this only lets a
+#: rounding step through.
+WHOLE_FRAME_TOLERANCE = 1e-3
+
+
+def keys_between_frames(holder, owner, prefix="", cues=False):
+    """The keys of one track that sit between whole frames.
+
+    Returns ``(kinds, frames, landed, merged)``: which kinds of key do -
+    ``"rotation"``, ``"position"``, ``"scale"``, ``"event"`` - every such
+    frame as keyed, the whole frames they are written at, and whether two
+    movement keys land on one whole frame and so go out as one. The file keys
+    whole frames only, so every key is written at the nearest whole frame,
+    with what the curve holds there; the rounding here is the export's own,
+    so what this says is what the file gets.
+
+    Cues are on the object itself, never on a joint, so *cues* is asked for
+    an object's track only. Two cues may share a frame anyway - they stack -
+    so a cue moved onto another is moved, not merged.
+    """
+    path, count, _rest = rotation_channel(owner)
+    channels = [("rotation", prefix + path, count),
+                ("position", prefix + "location", 3),
+                ("scale", prefix + "scale", 3)]
+    if cues:
+        channels.append(("event", f'["{NOTE_PROPERTY}"]', NOTE_SLOTS))
+    kinds, frames, landed = [], [], set()
+    merged = False
+    for kind, data_path, components in channels:
+        keyed = set()
+        for index in range(components):
+            fcurve = curve(holder, data_path, index)
+            if fcurve is not None:
+                keyed.update(point.co[0] for point in fcurve.keyframe_points)
+        off = sorted(frame for frame in keyed
+                     if abs(frame - round(frame)) > WHOLE_FRAME_TOLERANCE)
+        if not off:
+            continue
+        kinds.append(kind)
+        frames.extend(off)
+        landed.update(round(frame) for frame in off)
+        if kind != "event":
+            # Two keys that round to one frame become one key, at a value
+            # the curve has there and neither of them may hold.
+            wholes = [round(frame) for frame in keyed]
+            merged = merged or len(set(wholes)) < len(
+                {round(frame, 3) for frame in keyed})
+    return kinds, sorted(set(frames)), sorted(landed), merged
+
+
 def scene_frame_rate(scene):
     """The scene's frames per second, however the render settings express it."""
     render = scene.render
@@ -730,6 +782,21 @@ def channel_at(holder, data_path, components, default, frame):
         values.append(fcurve.evaluate(frame) if fcurve is not None
                       else default[index])
     return values
+
+
+def turn_at(holder, owner, frame, prefix=""):
+    """*owner*'s keyed rotation at *frame*, as a quaternion, or ``None``.
+
+    Read off whichever channel the owner's rotation mode keys - the one
+    Blender itself reads - and converted the way Blender converts it, so the
+    turn is exactly what the viewport shows on that frame. ``None`` when that
+    channel has no curve, which is a rotation nobody keyed.
+    """
+    path, count, rest = rotation_channel(owner)
+    if not any(curve(holder, prefix + path, index) for index in range(count)):
+        return None
+    return _as_quaternion(channel_at(holder, prefix + path, count, rest, frame),
+                          path, getattr(owner, "rotation_mode", "QUATERNION"))
 
 
 def frame_locals(obj, holder, rest, anchor, frames):
@@ -796,7 +863,8 @@ def refuse_wrong_frame_rate(scene, report):
         f"frame every {FRAME_MILLISECONDS} milliseconds, with nothing in the "
         f"file able to say otherwise. Written from this scene, the animation "
         f"would play at a different speed in game than it does here.",
-        fix=f"Press {FRAMES_PER_SECOND} fps in the 5DS Animation tab, or set "
+        fix=f"Press Set Scene To {FRAMES_PER_SECOND} fps in the 5DS Animation "
+            f"tab, or set "
             f"the scene's frame rate to {FRAMES_PER_SECOND}. The keys stay on "
             f"the frames they are on, so what you see after it is what the "
             f"game plays.")
